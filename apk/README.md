@@ -1,10 +1,14 @@
-# FolioDesk Phase 3.1 APK Build (`0.3.1-dev`, `versionCode 8`)
+# FolioDesk Latest APK & Build Downloads (GitHub Releases)
 
-## Files in `/apk`
-- `foliodesk-0.3.1-dev-debug.apk` — Compiled Phase 3.1 debug APK (copied automatically by Gradle `copyDebugApkToWorkspaceFolder` on every `assembleDebug` build).
-- `output-metadata.json` — Verified APK build metadata (`applicationId = "com.aistudio.foliodesk.vkmqrx"`, `versionName = "0.3.1-dev"`, `versionCode = 8`).
+This repository includes an automated GitHub Actions workflow at:
+`.github/workflows/latest-build-release.yml`
 
-## How to Download the Actual `.apk` File in AI Studio
-Because AI Studio's web Code File Explorer only displays text files and hides compiled binary `.apk` files from the browser tree:
-1. Tap the **`...` (three dots)** menu button right next to **`<> Code`** at the top of the AI Studio toolbar (visible in your screenshot).
-2. Choose **Download APK / Generate APK** (or **Export / Download ZIP**) to download the actual installable `.apk` binary to your phone or computer.
+## How It Works
+1. Push your latest project changes from AI Studio to your linked GitHub repository (`main` or `master` branch), or trigger **Actions -> Publish Latest APK & Source Build -> Run workflow**.
+2. GitHub Actions automatically builds the latest debug APK (`0.3.1-dev`, `versionCode 8`) and packages the latest source ZIP.
+3. Previous files on the **`latest`** GitHub Release are automatically removed and replaced with the new build (unless you manually run the workflow with `keep_previous_files = true`).
+
+## Permanent Download Links (replace `<YOUR_USERNAME>/<YOUR_REPO>`)
+- **Latest Release Page:** `https://github.com/<YOUR_USERNAME>/<YOUR_REPO>/releases/tag/latest`
+- **Direct Latest APK:** `https://github.com/<YOUR_USERNAME>/<YOUR_REPO>/releases/download/latest/foliodesk-latest-debug.apk`
+- **Direct Latest Source ZIP:** `https://github.com/<YOUR_USERNAME>/<YOUR_REPO>/releases/download/latest/foliodesk-latest-source.zip`
