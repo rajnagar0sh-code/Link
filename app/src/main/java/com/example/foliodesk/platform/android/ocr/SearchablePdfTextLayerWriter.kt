@@ -1,0 +1,328 @@
+package com.example.foliodesk.platform.android.ocr
+
+import android.content.Context
+import com.example.foliodesk.core.shared.ocr.OcrPageResult
+import com.example.foliodesk.core.shared.repository.DiagnosticLogger
+import com.example.foliodesk.platform.android.processing.AndroidPdfFileIo
+import com.tom_roush.pdfbox.pdmodel.PDDocument
+import com.tom_roush.pdfbox.pdmodel.PDPage
+import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
+import com.tom_roush.pdfbox.pdmodel.font.PDFont
+import com.tom_roush.pdfbox.pdmodel.font.PDType0Font
+import com.tom_roush.pdfbox.pdmodel.font.PDType1Font
+import com.tom_roush.pdfbox.pdmodel.graphics.state.RenderingMode
+import com.tom_roush.pdfbox.util.Matrix
+import java.text.Bidi
+
+/**
+ * Embeds an invisible, searchable, selectable Unicode text layer (`RenderingMode.NEITHER`)
+ * onto an existing PDF page while preserving 100% of the original scanned visual content,
+ * dimensions, cropBox, and page rotation.
+ *
+ * Uses dynamically synthesized subset-embedded glyphless Unicode TrueType fonts
+ * ([GlyphlessUnicodeTtfBuilder]) so any BMP script — Latin, Devanagari, Bengali, Gujarati,
+ * Gurmukhi, Tamil, Telugu, Kannada, Malayalam, Arabic, Hebrew, Cyrillic, Greek, Thai,
+ * Chinese (Simplified/Traditional), Japanese, Korean, Vietnamese, etc. — encodes losslessly
+ * with `/Encoding /Identity-H` + `/ToUnicode` CMap and zero `\uFFFD` corruption.
+ */
+class SearchablePdfTextLayerWriter(
+    private val context: Context,
+    private val logger: DiagnosticLogger
+) {
+
+    class DocumentFontBundle(
+        private val document: PDDocument,
+        private val logger: DiagnosticLogger
+    ) {
+        private var baseUnicodeFont: PDFont? = null
+        private val scriptExtensionFonts = mutableListOf<Pair<Set<Int>, PDFont>>()
+
+        fun fontForText(text: String): PDFont {
+            val base = ensureBaseFont()
+            if (canEncodeAll(base, text)) {
+                return base
+            }
+
+            // Check already-loaded extension fonts for this document
+            for ((covered, extFont) in scriptExtensionFonts) {
+                if (text.all { ch -> ch.code in covered } || canEncodeAll(extFont, text)) {
+                    return extFont
+                }
+            }
+
+            // Synthesize a compact glyphless Unicode TTF covering the encountered Unicode blocks
+            val expandedCodePoints = mutableSetOf<Int>()
+            var idx = 0
+            while (idx < text.length) {
+                val cp = text.codePointAt(idx)
+                idx += Character.charCount(cp)
+                if (cp in 0x0020..0xFFFE) {
+                    // Include a compact 128-codepoint aligned block around each code point so
+                    // subsequent words in the same script reuse this single font instance.
+                    val blockStart = (cp and 0xFF80).coerceAtLeast(0x0020)
+                    val blockEnd = (blockStart + 0x7F).coerceAtMost(0xFFFE)
+                    for (c in blockStart..blockEnd) {
+                        expandedCodePoints.add(c)
+                    }
+                }
+            }
+
+            if (expandedCodePoints.isEmpty()) return base
+
+            val extSuffix = "Ext${scriptExtensionFonts.size + 1}"
+            val loadedExt = runCatching {
+                val ttfBytes = GlyphlessUnicodeTtfBuilder.buildForExtraCodePoints(expandedCodePoints, extSuffix)
+                ttfBytes.inputStream().use { input ->
+                    PDType0Font.load(document, input, true)
+                }
+            }.recoverCatching {
+                val ttfBytes = GlyphlessUnicodeTtfBuilder.buildForExtraCodePoints(expandedCodePoints, extSuffix)
+                ttfBytes.inputStream().use { input ->
+                    PDType0Font.load(document, input, false)
+                }
+            }.onFailure { t ->
+                logger.warn(
+                    "SearchablePdfWriter",
+                    "Failed loading extended Unicode TTF: ${t::class.simpleName}: ${t.message}"
+                )
+            }.getOrNull()
+
+            if (loadedExt != null) {
+                scriptExtensionFonts.add(expandedCodePoints to loadedExt)
+                return loadedExt
+            }
+            return base
+        }
+
+        private fun ensureBaseFont(): PDFont {
+            baseUnicodeFont?.let { return it }
+            val loaded = runCatching {
+                val ttfBytes = GlyphlessUnicodeTtfBuilder.defaultTtfBytes()
+                ttfBytes.inputStream().use { input ->
+                    PDType0Font.load(document, input, true)
+                }
+            }.recoverCatching {
+                val ttfBytes = GlyphlessUnicodeTtfBuilder.defaultTtfBytes()
+                ttfBytes.inputStream().use { input ->
+                    PDType0Font.load(document, input, false)
+                }
+            }.onFailure { t ->
+                logger.warn(
+                    "SearchablePdfWriter",
+                    "Failed loading glyphless Unicode TTF: ${t::class.simpleName}: ${t.message}"
+                )
+            }.getOrNull() ?: PDType1Font.HELVETICA
+            baseUnicodeFont = loaded
+            return loaded
+        }
+
+        private fun canEncodeAll(font: PDFont, text: String): Boolean =
+            runCatching { font.encode(text) }.isSuccess
+    }
+
+    fun createFontBundle(document: PDDocument): DocumentFontBundle =
+        DocumentFontBundle(document = document, logger = logger)
+
+    /**
+     * Appends invisible Unicode OCR words onto [page] aligned with [pageResult]'s normalized
+     * visual coordinates, accounting accurately for `cropBox` and `page.rotation` (0/90/180/270).
+     *
+     * Returns the number of words successfully embedded on the page.
+     */
+    fun embedInvisibleTextLayer(
+        document: PDDocument,
+        page: PDPage,
+        pageResult: OcrPageResult,
+        fontBundle: DocumentFontBundle
+    ): Int {
+        if (pageResult.words.isEmpty()) return 0
+
+        val cropBox = page.cropBox ?: page.mediaBox
+        val llx = cropBox.lowerLeftX
+        val lly = cropBox.lowerLeftY
+        val boxW = cropBox.width.coerceAtLeast(1f)
+        val boxH = cropBox.height.coerceAtLeast(1f)
+        val rotation = AndroidPdfFileIo.normalizeRotation(page.rotation)
+
+        val visualWidthPts = if (rotation == 90 || rotation == 270) boxH else boxW
+        val visualHeightPts = if (rotation == 90 || rotation == 270) boxW else boxH
+
+        var embeddedCount = 0
+
+        PDPageContentStream(
+            document,
+            page,
+            PDPageContentStream.AppendMode.APPEND,
+            true,
+            true
+        ).use { content ->
+            content.saveGraphicsState()
+
+            for (word in pageResult.words) {
+                val rawText = sanitizeForPdfEmbedding(word.text)
+                if (rawText.isEmpty() || !word.boundingBox.isValid) continue
+
+                val font = fontBundle.fontForText(rawText)
+                val encodableText = filterEncodableCharacters(rawText, font)
+                if (encodableText.isEmpty()) continue
+                val pdfVisualText = prepareForPdfVisualOrder(encodableText)
+
+                val box = word.boundingBox.clamped()
+                val targetWordHeightPts = (box.height * visualHeightPts).coerceIn(4f, visualHeightPts * 0.5f)
+                val targetWordWidthPts = (box.width * visualWidthPts).coerceAtLeast(2f)
+
+                val baselineNormY = (box.bottom - box.height * 0.18f).coerceIn(0f, 1f)
+                val startNormX = box.left.coerceIn(0f, 1f)
+
+                val fontSize = (targetWordHeightPts * 0.85f).coerceIn(4f, 144f)
+                val naturalWidthPts = runCatching {
+                    (font.getStringWidth(pdfVisualText) / 1000f) * fontSize
+                }.getOrDefault(targetWordWidthPts)
+
+                val horizontalScalePct = if (naturalWidthPts > 0.1f) {
+                    ((targetWordWidthPts / naturalWidthPts) * 100f).coerceIn(25f, 400f)
+                } else {
+                    100f
+                }
+
+                val matrix = computePdfTextMatrix(
+                    normX = startNormX,
+                    normBaselineY = baselineNormY,
+                    llx = llx,
+                    lly = lly,
+                    boxW = boxW,
+                    boxH = boxH,
+                    rotation = rotation
+                )
+
+                val wroteWord = runCatching {
+                    content.beginText()
+                    content.setRenderingMode(RenderingMode.NEITHER)
+                    content.setFont(font, fontSize)
+                    content.setHorizontalScaling(horizontalScalePct)
+                    content.setTextMatrix(matrix)
+                    content.showText(pdfVisualText)
+                    content.endText()
+                }.isSuccess
+
+                if (wroteWord) {
+                    embeddedCount++
+                }
+            }
+
+            content.restoreGraphicsState()
+        }
+
+        return embeddedCount
+    }
+
+    private fun computePdfTextMatrix(
+        normX: Float,
+        normBaselineY: Float,
+        llx: Float,
+        lly: Float,
+        boxW: Float,
+        boxH: Float,
+        rotation: Int
+    ): Matrix {
+        return when (rotation) {
+            90 -> {
+                val pdfX = llx + normBaselineY * boxW
+                val pdfY = lly + normX * boxH
+                Matrix(0f, 1f, -1f, 0f, pdfX, pdfY)
+            }
+
+            180 -> {
+                val pdfX = llx + (1f - normX) * boxW
+                val pdfY = lly + normBaselineY * boxH
+                Matrix(-1f, 0f, 0f, -1f, pdfX, pdfY)
+            }
+
+            270 -> {
+                val pdfX = llx + (1f - normBaselineY) * boxW
+                val pdfY = lly + (1f - normX) * boxH
+                Matrix(0f, -1f, 1f, 0f, pdfX, pdfY)
+            }
+
+            else -> {
+                val pdfX = llx + normX * boxW
+                val pdfY = lly + (1f - normBaselineY) * boxH
+                Matrix(1f, 0f, 0f, 1f, pdfX, pdfY)
+            }
+        }
+    }
+
+    private fun sanitizeForPdfEmbedding(input: String): String {
+        val sb = StringBuilder(input.length)
+        for (ch in input) {
+            if (ch == '\r' || ch == '\n' || ch == '\t' || ch.code < 0x20 || ch == '\uFFFD') {
+                continue
+            }
+            sb.append(ch)
+        }
+        return sb.toString().trim()
+    }
+
+    private fun filterEncodableCharacters(text: String, font: PDFont): String {
+        if (runCatching { font.encode(text) }.isSuccess) {
+            return text
+        }
+        val sb = StringBuilder(text.length)
+        var i = 0
+        while (i < text.length) {
+            val cp = text.codePointAt(i)
+            val charStr = String(Character.toChars(cp))
+            if (runCatching { font.encode(charStr) }.isSuccess) {
+                sb.append(charStr)
+            }
+            i += Character.charCount(cp)
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Converts logical Unicode text containing RTL characters (Arabic, Hebrew, Syriac, Thaana, etc.)
+     * into PDF-standard visual left-to-right glyph order so standard PDF readers and PDFBox
+     * `PDFTextStripper` BiDi extraction recover the exact logical Unicode string.
+     */
+    private fun prepareForPdfVisualOrder(text: String): String {
+        val chars = text.toCharArray()
+        if (!Bidi.requiresBidi(chars, 0, chars.size)) return text
+        val bidi = Bidi(text, Bidi.DIRECTION_DEFAULT_LEFT_TO_RIGHT)
+        val runCount = bidi.runCount
+        if (runCount <= 0) return text
+
+        val runs = Array<Pair<String, Int>>(runCount) { idx ->
+            val start = bidi.getRunStart(idx)
+            val limit = bidi.getRunLimit(idx)
+            text.substring(start, limit) to bidi.getRunLevel(idx)
+        }
+        val levels = ByteArray(runCount) { idx -> runs[idx].second.toByte() }
+        Bidi.reorderVisually(levels, 0, runs, 0, runCount)
+
+        val out = StringBuilder(text.length)
+        for ((runText, level) in runs) {
+            if ((level and 1) == 1) {
+                out.append(reverseCodePoints(runText))
+            } else {
+                out.append(runText)
+            }
+        }
+        return out.toString()
+    }
+
+    private fun reverseCodePoints(input: String): String {
+        val cps = mutableListOf<Int>()
+        var i = 0
+        while (i < input.length) {
+            val cp = input.codePointAt(i)
+            cps.add(cp)
+            i += Character.charCount(cp)
+        }
+        val sb = StringBuilder(input.length)
+        for (j in cps.lastIndex downTo 0) {
+            sb.appendCodePoint(cps[j])
+        }
+        return sb.toString()
+    }
+}

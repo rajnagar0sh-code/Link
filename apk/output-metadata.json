@@ -1,0 +1,22 @@
+{
+  "version": 3,
+  "artifactType": {
+    "type": "APK",
+    "kind": "Directory"
+  },
+  "applicationId": "com.aistudio.foliodesk.vkmqrx",
+  "variantName": "debug",
+  "releasePhase": "Phase 3.1",
+  "elements": [
+    {
+      "type": "SINGLE",
+      "filters": [],
+      "attributes": [],
+      "versionCode": 8,
+      "versionName": "0.3.1-dev",
+      "outputFile": "foliodesk-0.3.1-dev-debug.apk"
+    }
+  ],
+  "elementType": "File",
+  "minSdkVersionForDexing": 24
+}

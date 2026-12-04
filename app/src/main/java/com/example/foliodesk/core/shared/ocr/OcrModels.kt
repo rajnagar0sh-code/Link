@@ -1,0 +1,273 @@
+package com.example.foliodesk.core.shared.ocr
+
+import kotlinx.coroutines.flow.Flow
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Pure Kotlin OCR domain models and platform-agnostic contracts.
+ * Zero Android or JVM-UI imports so iOS, Desktop, and Web clients can share this layer directly.
+ */
+enum class OcrTextSource {
+    EMBEDDED,
+    OCR
+}
+
+/**
+ * Normalized visual-page bounding box in [0f..1f] coordinates where (0, 0) is the
+ * top-left of the upright rendered page (after cropBox and page rotation) and (1, 1) is bottom-right.
+ */
+data class OcrBoundingBox(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float
+) {
+    val width: Float get() = (right - left).coerceAtLeast(0f)
+    val height: Float get() = (bottom - top).coerceAtLeast(0f)
+    val centerX: Float get() = (left + right) / 2f
+    val centerY: Float get() = (top + bottom) / 2f
+    val area: Float get() = width * height
+    val isValid: Boolean
+        get() = left.isFinite() && top.isFinite() && right.isFinite() && bottom.isFinite() &&
+            left in 0f..1f && top in 0f..1f && right in 0f..1f && bottom in 0f..1f &&
+            right > left && bottom > top
+
+    fun clamped(): OcrBoundingBox {
+        val l = left.coerceIn(0f, 1f)
+        val t = top.coerceIn(0f, 1f)
+        val r = right.coerceIn(l, 1f)
+        val b = bottom.coerceIn(t, 1f)
+        return OcrBoundingBox(l, t, r, b)
+    }
+
+    fun contains(normX: Float, normY: Float, padding: Float = 0f): Boolean =
+        normX in (left - padding)..(right + padding) &&
+            normY in (top - padding)..(bottom + padding)
+
+    fun intersectionOverUnion(other: OcrBoundingBox): Float {
+        val interL = max(left, other.left)
+        val interT = max(top, other.top)
+        val interR = min(right, other.right)
+        val interB = min(bottom, other.bottom)
+        if (interR <= interL || interB <= interT) return 0f
+        val interArea = (interR - interL) * (interB - interT)
+        val unionArea = area + other.area - interArea
+        return if (unionArea > 0f) interArea / unionArea else 0f
+    }
+
+    companion object {
+        fun fromPixelRect(
+            leftPx: Int,
+            topPx: Int,
+            rightPx: Int,
+            bottomPx: Int,
+            imageWidthPx: Int,
+            imageHeightPx: Int
+        ): OcrBoundingBox? {
+            if (imageWidthPx <= 0 || imageHeightPx <= 0) return null
+            if (rightPx <= leftPx || bottomPx <= topPx) return null
+            val box = OcrBoundingBox(
+                left = (leftPx.toFloat() / imageWidthPx.toFloat()).coerceIn(0f, 1f),
+                top = (topPx.toFloat() / imageHeightPx.toFloat()).coerceIn(0f, 1f),
+                right = (rightPx.toFloat() / imageWidthPx.toFloat()).coerceIn(0f, 1f),
+                bottom = (bottomPx.toFloat() / imageHeightPx.toFloat()).coerceIn(0f, 1f)
+            )
+            return if (box.width > 0.0001f && box.height > 0.0001f) box else null
+        }
+
+        fun merge(boxes: List<OcrBoundingBox>): OcrBoundingBox? {
+            if (boxes.isEmpty()) return null
+            var minL = Float.POSITIVE_INFINITY
+            var minT = Float.POSITIVE_INFINITY
+            var maxR = Float.NEGATIVE_INFINITY
+            var maxB = Float.NEGATIVE_INFINITY
+            for (box in boxes) {
+                minL = min(minL, box.left)
+                minT = min(minT, box.top)
+                maxR = max(maxR, box.right)
+                maxB = max(maxB, box.bottom)
+            }
+            return OcrBoundingBox(minL, minT, maxR, maxB).clamped()
+        }
+    }
+}
+
+data class OcrTextSymbol(
+    val text: String,
+    val boundingBox: OcrBoundingBox,
+    val confidence: Float? = null
+)
+
+data class OcrTextWord(
+    val text: String,
+    val boundingBox: OcrBoundingBox,
+    val confidence: Float? = null,
+    val lineIndex: Int = 0,
+    val symbols: List<OcrTextSymbol> = emptyList()
+)
+
+data class OcrTextLine(
+    val lineIndex: Int,
+    val text: String,
+    val boundingBox: OcrBoundingBox,
+    val words: List<OcrTextWord>
+)
+
+data class OcrTextBlock(
+    val blockIndex: Int,
+    val boundingBox: OcrBoundingBox,
+    val lines: List<OcrTextLine>
+)
+
+data class OcrPageResult(
+    val pageIndex: Int,
+    val fullText: String,
+    val words: List<OcrTextWord>,
+    val lines: List<OcrTextLine>,
+    val blocks: List<OcrTextBlock> = emptyList(),
+    val averageConfidence: Float? = null,
+    val source: OcrTextSource = OcrTextSource.OCR,
+    val detectedScripts: List<OcrDetectedScript> = emptyList(),
+    val appliedModelCodes: List<String> = emptyList()
+)
+
+enum class OcrModelInstallState {
+    NOT_INSTALLED,
+    DOWNLOADING,
+    INSTALLED,
+    CORRUPTED,
+    ERROR
+}
+
+data class OcrModelInfo(
+    val model: OcrModelDefinition,
+    val state: OcrModelInstallState,
+    val installedBytes: Long = 0L,
+    val expectedBytes: Long = model.approximateSizeBytes,
+    val downloadProgress: Float = 0f,
+    val errorMessage: String? = null,
+    val sha256Hex: String? = null
+) {
+    val code: String get() = model.code
+    val isReady: Boolean get() = state == OcrModelInstallState.INSTALLED
+}
+
+sealed interface OcrModelDownloadResult {
+    data class Success(val modelInfo: OcrModelInfo) : OcrModelDownloadResult
+    data class Failure(val message: String, val isRecoverable: Boolean = true) : OcrModelDownloadResult
+    data object Cancelled : OcrModelDownloadResult
+}
+
+/**
+ * Manages on-demand download, cancellation, integrity verification, active-job deletion safety,
+ * and offline availability of all OCR language, script, and OSD support models.
+ */
+interface OcrModelManager {
+    fun observeModels(): Flow<List<OcrModelInfo>>
+    suspend fun refreshModelStates(): List<OcrModelInfo>
+    suspend fun isInstalled(model: OcrModelDefinition): Boolean
+    suspend fun isInstalledCode(modelCode: String): Boolean
+    suspend fun installedModelCodes(): Set<String>
+    suspend fun missingModels(models: List<OcrModelDefinition>): List<OcrModelDefinition>
+    fun getTessdataParentDirectoryPath(): String
+    suspend fun downloadModel(
+        model: OcrModelDefinition,
+        onProgress: suspend (fraction: Float, downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _, _ -> }
+    ): OcrModelDownloadResult
+    fun cancelDownload(modelCode: String)
+    suspend fun deleteModel(model: OcrModelDefinition): Boolean
+    suspend fun verifyModelIntegrity(model: OcrModelDefinition): Boolean
+    fun markModelsInUse(jobId: String, modelCodes: Collection<String>)
+    fun releaseModelsInUse(jobId: String)
+    fun isModelInUse(modelCode: String): Boolean
+}
+
+/**
+ * Platform-opaque raster page image handle so the pure-Kotlin OCR contract never depends on android.graphics.Bitmap.
+ */
+interface OcrPageImageHandle {
+    val widthPx: Int
+    val heightPx: Int
+}
+
+/**
+ * A writing script (and optional specific language code) detected on a document page or region.
+ */
+data class OcrDetectedScript(
+    val scriptName: String,
+    val confidence: Float,
+    val suggestedLanguageCode: String? = null,
+    val regionLabel: String = "page"
+)
+
+data class OcrScriptDetectionRequest(
+    val pageIndex: Int,
+    val tessdataParentPath: String,
+    val imageHandle: OcrPageImageHandle,
+    val installedModelCodes: Set<String> = emptySet()
+)
+
+data class OcrPageScriptDetection(
+    val pageIndex: Int,
+    val detectedScripts: List<OcrDetectedScript>,
+    val orientationDegrees: Int = 0,
+    val isUncertain: Boolean = false,
+    val uncertaintyReason: String? = null
+) {
+    val hasConfidentDetection: Boolean
+        get() = !isUncertain && detectedScripts.isNotEmpty()
+}
+
+data class OcrProcessingRequest(
+    val pageIndex: Int,
+    val models: List<OcrModelDefinition>,
+    val tessdataParentPath: String,
+    val imageHandle: OcrPageImageHandle
+)
+
+sealed interface OcrProcessingResult {
+    data class Success(val pageResult: OcrPageResult) : OcrProcessingResult
+    data class Failure(val reason: String, val recoverable: Boolean = false) : OcrProcessingResult
+}
+
+/**
+ * Platform-agnostic OCR recognition and script-detection engine contract.
+ * On Android, backed by Tesseract4Android; in unit/Robolectric tests, injectable cleanly for deterministic pipelines.
+ */
+interface OcrProcessingEngine {
+    val engineName: String
+    val requiresOsdModelForAutoDetect: Boolean get() = true
+    suspend fun detectPageScripts(request: OcrScriptDetectionRequest): OcrPageScriptDetection
+    suspend fun recognizePage(request: OcrProcessingRequest): OcrProcessingResult
+}
+
+enum class OcrPageDisposition {
+    PRESERVE_EMBEDDED_TEXT,
+    RUN_OCR
+}
+
+data class OcrDocumentInspection(
+    val totalPages: Int,
+    val embeddedTextPageIndices: Set<Int>,
+    val scannedPageIndices: Set<Int>,
+    val embeddedDetectedScripts: List<OcrDetectedScript> = emptyList()
+) {
+    val isFullyDigital: Boolean get() = totalPages > 0 && scannedPageIndices.isEmpty()
+    val isFullyScanned: Boolean get() = totalPages > 0 && embeddedTextPageIndices.isEmpty()
+    val isMixedContent: Boolean get() = embeddedTextPageIndices.isNotEmpty() && scannedPageIndices.isNotEmpty()
+}
+
+data class OcrJobSummary(
+    val mode: OcrLanguageMode,
+    val appliedModels: List<OcrModelDefinition>,
+    val detectedScripts: List<OcrDetectedScript> = emptyList(),
+    val uncertainPages: List<Int> = emptyList(),
+    val uncertaintyNote: String? = null,
+    val totalPages: Int,
+    val ocrProcessedPages: Int,
+    val embeddedTextPreservedPages: Int,
+    val blankOrEmptyPages: Int,
+    val recognizedWordCount: Int,
+    val averageConfidence: Float?
+)

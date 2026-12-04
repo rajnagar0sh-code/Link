@@ -1,0 +1,6 @@
+{
+  "name": "Project P",
+  "description": "Independent cross-platform-ready PDF and document workspace foundation with modular architecture, central tool registry, Storage Access Framework file management, and PDF viewer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

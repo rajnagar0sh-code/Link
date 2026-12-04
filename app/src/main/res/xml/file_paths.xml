@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path
+        name="workspace_exports"
+        path="folios_tmp/" />
+    <files-path
+        name="processed_outputs"
+        path="processed_pdfs/" />
+    <files-path
+        name="converted_outputs"
+        path="converted_files/" />
+</paths>
