@@ -129,7 +129,8 @@ data class OcrPageResult(
     val averageConfidence: Float? = null,
     val source: OcrTextSource = OcrTextSource.OCR,
     val detectedScripts: List<OcrDetectedScript> = emptyList(),
-    val appliedModelCodes: List<String> = emptyList()
+    val appliedModelCodes: List<String> = emptyList(),
+    val variantsAttempted: Int = 1
 )
 
 enum class OcrModelInstallState {
@@ -213,7 +214,9 @@ data class OcrPageScriptDetection(
     val detectedScripts: List<OcrDetectedScript>,
     val orientationDegrees: Int = 0,
     val isUncertain: Boolean = false,
-    val uncertaintyReason: String? = null
+    val uncertaintyReason: String? = null,
+    val rotateDegrees: Int = 0,
+    val orientationConfidence: Float = 0f
 ) {
     val hasConfidentDetection: Boolean
         get() = !isUncertain && detectedScripts.isNotEmpty()
@@ -265,6 +268,27 @@ data class OcrDocumentInspection(
             (embeddedTextPageIndices.isNotEmpty() && scannedPageIndices.isNotEmpty())
 }
 
+/**
+ * Per-page diagnostic telemetry distinguishing genuinely blank pages from OCR-required pages
+ * that yielded zero recognized words or low-confidence output.
+ */
+data class OcrPageDiagnostics(
+    val pageIndex: Int,
+    val requiredOcr: Boolean,
+    val isBlankPage: Boolean = false,
+    val candidateRegionsDetected: Int = 0,
+    val candidateRegionsRejected: Int = 0,
+    val regionsOcrProcessed: Int = 0,
+    val recognitionVariantsAttempted: Int = 0,
+    val wordsRecognizedCount: Int = 0,
+    val wordsEmbeddedCount: Int = 0,
+    val duplicateEmbeddedWordsSkipped: Int = 0,
+    val averageConfidence: Float? = null,
+    val appliedOrientationCorrectionDegrees: Int = 0,
+    val hadZeroWordsDespiteVisibleContent: Boolean = false,
+    val lowConfidenceWarning: Boolean = false
+)
+
 data class OcrJobSummary(
     val mode: OcrLanguageMode,
     val appliedModels: List<OcrModelDefinition>,
@@ -281,5 +305,13 @@ data class OcrJobSummary(
     val regionsOcrProcessed: Int = 0,
     val duplicateEmbeddedWordsSkipped: Int = 0,
     val handwritingSupported: Boolean = false,
-    val handwritingStatusNote: String? = null
+    val handwritingStatusNote: String? = null,
+    val pagesRequiringOcr: Int = ocrProcessedPages,
+    val candidateRegionsDetected: Int = 0,
+    val candidateRegionsRejected: Int = 0,
+    val recognitionVariantsAttempted: Int = 0,
+    val zeroWordOcrPages: List<Int> = emptyList(),
+    val lowConfidencePages: List<Int> = emptyList(),
+    val wordsEmbeddedCount: Int = recognizedWordCount,
+    val perPageDiagnostics: List<OcrPageDiagnostics> = emptyList()
 )

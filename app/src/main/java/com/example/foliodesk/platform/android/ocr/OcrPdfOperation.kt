@@ -23,6 +23,7 @@ import com.example.foliodesk.core.shared.ocr.OcrMixedContentMerger
 import com.example.foliodesk.core.shared.ocr.OcrModelDefinition
 import com.example.foliodesk.core.shared.ocr.OcrModelManager
 import com.example.foliodesk.core.shared.ocr.OcrPageContentClassification
+import com.example.foliodesk.core.shared.ocr.OcrPageDiagnostics
 import com.example.foliodesk.core.shared.ocr.OcrPageResult
 import com.example.foliodesk.core.shared.ocr.OcrProcessingEngine
 import com.example.foliodesk.core.shared.ocr.OcrProcessingRequest
@@ -295,8 +296,11 @@ class OcrPdfOperation(
                     }
                 }
 
-                // Phase 2: In AUTO_DETECT mode, detect scripts per page/region and verify required models
+                // Phase 2: In AUTO_DETECT mode, detect scripts & embedded-image orientation per page/region
+                //          and verify required models without silently truncating detected scripts past 4.
                 val perPagePlannedModels = LinkedHashMap<Int, List<OcrModelDefinition>>()
+                val perPageOrientationRotation = LinkedHashMap<Int, Int>()
+                val perRegionOrientationRotation = LinkedHashMap<String, Int>()
                 val allDetectedScripts = mutableListOf<OcrDetectedScript>()
                 val uncertainPages = mutableListOf<Int>()
                 val uncertaintyReasons = mutableListOf<String>()
@@ -308,7 +312,7 @@ class OcrPdfOperation(
                                 missingModels = listOf(OcrLanguageCatalog.OSD_MODEL),
                                 detectedScripts = emptyList(),
                                 requiresOsdDownload = true,
-                                userMessage = "Automatic language detection requires a one-time script-detection pack download before scanning this document."
+                                userMessage = "Automatic script detection requires a one-time OSD pack download before scanning this document."
                             )
                         )
                     }
@@ -334,7 +338,7 @@ class OcrPdfOperation(
                         onProgress(
                             ProcessingProgress(
                                 fraction = detectFrac.coerceIn(0.05f, 0.25f),
-                                stageLabel = "Detecting languages on page ${pageIndex + 1} of $pageCount",
+                                stageLabel = "Detecting scripts on page ${pageIndex + 1} of $pageCount",
                                 processedUnits = idx,
                                 totalUnits = pagesNeedingOcr.size
                             )
@@ -358,7 +362,7 @@ class OcrPdfOperation(
                             targetDpi = minOf(spec.targetDpi, 180)
                         ) ?: return@withContext RawOperationOutput.Failed(
                             ProcessingError.ExecutionFailure(
-                                "Failed to render page ${pageIndex + 1} for language detection."
+                                "Failed to render page ${pageIndex + 1} for script detection."
                             )
                         )
 
@@ -387,6 +391,10 @@ class OcrPdfOperation(
                                             )
                                         )
                                         detectedFromImage.addAll(det.detectedScripts)
+                                        val recommendedRot = resolveRecommendedRotation(det)
+                                        if (recommendedRot != 0) {
+                                            perRegionOrientationRotation[region.regionId] = recommendedRot
+                                        }
                                         if (det.detectedScripts.isEmpty() && regionUncertaintyReason == null) {
                                             regionUncertaintyReason = det.uncertaintyReason
                                         }
@@ -406,6 +414,10 @@ class OcrPdfOperation(
                                     )
                                 )
                                 detectedFromImage.addAll(det.detectedScripts)
+                                val recommendedRot = resolveRecommendedRotation(det)
+                                if (recommendedRot != 0) {
+                                    perPageOrientationRotation[pageIndex] = recommendedRot
+                                }
                                 regionUncertaintyReason = det.uncertaintyReason
                             }
                         } finally {
@@ -440,12 +452,13 @@ class OcrPdfOperation(
                         return@withContext RawOperationOutput.Failed(
                             ProcessingError.OcrDetectionUncertain(
                                 userMessage = uncertaintyReasons.firstOrNull()
-                                    ?: "Could not reliably detect the language of this document automatically. Switch to manual selection to choose languages."
+                                    ?: "Could not reliably detect the writing script of this document automatically. Switch to manual selection to choose exact languages."
                             )
                         )
                     }
 
-                    // Plan minimal models per page
+                    // Plan minimal models per page (preserves ALL detected scripts; native memory is
+                    // protected via bounded sequential model batches during recognition)
                     val docFallbackModels = OcrAutoDetectionPipeline.planModelsForDetectedScripts(
                         detectedScripts = mergedDocScripts,
                         installedModelCodes = installedCodes
@@ -475,7 +488,7 @@ class OcrPdfOperation(
                                 missingModels = missingDetectedModels,
                                 detectedScripts = mergedDocScripts,
                                 requiresOsdDownload = false,
-                                userMessage = "Detected $scriptSummary text. Download $packNames to continue."
+                                userMessage = "Detected $scriptSummary script. Download $packNames to continue."
                             )
                         )
                     }
@@ -502,12 +515,19 @@ class OcrPdfOperation(
                 var ocrProcessedPages = 0
                 var mixedContentPagesProcessed = 0
                 var regionsOcrProcessed = 0
+                var totalCandidateRegionsDetected = 0
+                var totalCandidateRegionsRejected = 0
+                var totalRecognitionVariantsAttempted = 0
                 var duplicateEmbeddedWordsSkipped = 0
                 var embeddedPreservedPages = 0
                 var blankOrEmptyPages = 0
                 var totalRecognizedWords = 0
                 val pageConfidences = mutableListOf<Float>()
                 val verificationSampleTokens = mutableListOf<String>()
+                val perPageVerificationTokens = LinkedHashMap<Int, MutableList<String>>()
+                val perPageDiagnostics = ArrayList<OcrPageDiagnostics>(pageCount)
+                val zeroWordOcrPages = mutableListOf<Int>()
+                val lowConfidencePages = mutableListOf<Int>()
 
                 val recognitionProgressStart = if (spec.languageMode == OcrLanguageMode.AUTO_DETECT) 0.28f else 0.08f
                 val recognitionProgressSpan = 0.92f - recognitionProgressStart
@@ -522,11 +542,20 @@ class OcrPdfOperation(
                     // Pure digital page with no candidate image regions (and force re-OCR off): preserve untouched
                     if (pageIndex !in pagesNeedingOcr) {
                         embeddedPreservedPages++
-                        if (verificationSampleTokens.size < 8) {
-                            extractVerificationToken(analysis.embeddedFullText)?.let {
-                                verificationSampleTokens.add(it)
+                        val token = extractVerificationToken(analysis.embeddedFullText)
+                        if (token != null) {
+                            if (verificationSampleTokens.size < 8) {
+                                verificationSampleTokens.add(token)
                             }
+                            perPageVerificationTokens.getOrPut(pageIndex) { mutableListOf() }.add(token)
                         }
+                        perPageDiagnostics.add(
+                            OcrPageDiagnostics(
+                                pageIndex = pageIndex,
+                                requiredOcr = false,
+                                isBlankPage = false
+                            )
+                        )
                         continue
                     }
 
@@ -565,6 +594,12 @@ class OcrPdfOperation(
                     val rawRecognizedWords = mutableListOf<OcrTextWord>()
                     val pageResultConfidences = mutableListOf<Float>()
                     var pageFailureReason: String? = null
+                    var pageCandidateRegionsDetected = 0
+                    var pageCandidateRegionsRejected = 0
+                    var pageRegionsOcrProcessed = 0
+                    var pageVariantsAttempted = 0
+                    var pageHasVisibleTextContent = false
+                    var pageAppliedRotationDeg = perPageOrientationRotation[pageIndex] ?: 0
 
                     try {
                         val useTightRegions = isMixedRegionPage &&
@@ -572,21 +607,37 @@ class OcrPdfOperation(
                             analysis.candidateImageRegions.isNotEmpty()
 
                         if (useTightRegions) {
+                            pageCandidateRegionsDetected = analysis.candidateImageRegions.size
+                            totalCandidateRegionsDetected += pageCandidateRegionsDetected
                             for (region in analysis.candidateImageRegions) {
                                 currentCoroutineContext().ensureActive()
-                                val cropInfo = cropBitmapRegion(pageBitmap, region.boundingBox) ?: continue
+                                val cropInfo = cropBitmapRegion(pageBitmap, region.boundingBox) ?: run {
+                                    pageCandidateRegionsRejected++
+                                    totalCandidateRegionsRejected++
+                                    continue
+                                }
                                 try {
                                     // Avoid wasting OCR on flat decorative banners / blank rectangles
                                     if (!regionAnalyzer.hasLikelyTextContent(cropInfo.bitmap)) {
+                                        pageCandidateRegionsRejected++
+                                        totalCandidateRegionsRejected++
                                         continue
                                     }
+                                    pageHasVisibleTextContent = true
+                                    pageRegionsOcrProcessed++
                                     regionsOcrProcessed++
+
+                                    val regionRotDeg = perRegionOrientationRotation[region.regionId] ?: 0
+                                    if (regionRotDeg != 0 && pageAppliedRotationDeg == 0) {
+                                        pageAppliedRotationDeg = regionRotDeg
+                                    }
                                     when (
                                         val regionRes = recognizePageWithModels(
                                             pageIndex = pageIndex,
                                             models = modelsForPage,
                                             tessdataParentPath = tessdataParentPath,
-                                            imageHandle = AndroidBitmapOcrImageHandle(cropInfo.bitmap)
+                                            bitmap = cropInfo.bitmap,
+                                            appliedClockwiseRotationDegrees = regionRotDeg
                                         )
                                     ) {
                                         is OcrProcessingResult.Failure -> {
@@ -594,6 +645,8 @@ class OcrPdfOperation(
                                             break
                                         }
                                         is OcrProcessingResult.Success -> {
+                                            pageVariantsAttempted += regionRes.pageResult.variantsAttempted
+                                            totalRecognitionVariantsAttempted += regionRes.pageResult.variantsAttempted
                                             val remapped = OcrMixedContentMerger.remapRegionWordsToPage(
                                                 regionWords = regionRes.pageResult.words,
                                                 regionBox = cropInfo.paddedNormalizedBox
@@ -622,19 +675,26 @@ class OcrPdfOperation(
                             }
                         } else {
                             // Full-page OCR (for scanned pages, force re-OCR, or mixed-content fallback)
+                            pageCandidateRegionsDetected = max(1, analysis.candidateImageRegions.size)
+                            totalCandidateRegionsDetected += pageCandidateRegionsDetected
+                            pageHasVisibleTextContent = regionAnalyzer.hasLikelyTextContent(pageBitmap)
+                            pageRegionsOcrProcessed++
                             regionsOcrProcessed++
                             when (
                                 val fullRes = recognizePageWithModels(
                                     pageIndex = pageIndex,
                                     models = modelsForPage,
                                     tessdataParentPath = tessdataParentPath,
-                                    imageHandle = AndroidBitmapOcrImageHandle(pageBitmap)
+                                    bitmap = pageBitmap,
+                                    appliedClockwiseRotationDegrees = pageAppliedRotationDeg
                                 )
                             ) {
                                 is OcrProcessingResult.Failure -> {
                                     pageFailureReason = fullRes.reason
                                 }
                                 is OcrProcessingResult.Success -> {
+                                    pageVariantsAttempted += fullRes.pageResult.variantsAttempted
+                                    totalRecognitionVariantsAttempted += fullRes.pageResult.variantsAttempted
                                     if (fullRes.pageResult.words.isNotEmpty()) {
                                         rawRecognizedWords.addAll(fullRes.pageResult.words)
                                         fullRes.pageResult.averageConfidence?.let { pageResultConfidences.add(it) }
@@ -669,7 +729,7 @@ class OcrPdfOperation(
                         )
                     }
 
-                    // Geometrically deduplicate against existing embedded digital text on mixed pages
+                    // Text-aware + spatial deduplication against existing embedded digital text on mixed pages
                     val mergeResult = OcrMixedContentMerger.mergeAndDeduplicate(
                         ocrWords = rawRecognizedWords,
                         embeddedWords = if (isMixedRegionPage) analysis.embeddedWordBoxes else emptyList(),
@@ -681,21 +741,50 @@ class OcrPdfOperation(
                     if (isMixedRegionPage) {
                         mixedContentPagesProcessed++
                         embeddedPreservedPages++
-                        if (verificationSampleTokens.size < 8) {
-                            extractVerificationToken(analysis.embeddedFullText)?.let {
-                                verificationSampleTokens.add(it)
+                        extractVerificationToken(analysis.embeddedFullText)?.let { token ->
+                            if (verificationSampleTokens.size < 8) {
+                                verificationSampleTokens.add(token)
                             }
+                            perPageVerificationTokens.getOrPut(pageIndex) { mutableListOf() }.add(token)
                         }
                     }
 
                     val wordsToEmbed = mergeResult.newOcrWordsToEmbed
+                    var embeddedOnPage = 0
+                    var pageAvgConf: Float? = null
+                    var pageIsBlank = false
+                    var pageHadZeroWordsDespiteContent = false
+                    var pageLowConfWarning = false
+
                     if (wordsToEmbed.isEmpty()) {
                         if (!isMixedRegionPage) {
-                            blankOrEmptyPages++
+                            if (pageHasVisibleTextContent) {
+                                pageHadZeroWordsDespiteContent = true
+                                zeroWordOcrPages.add(pageIndex)
+                            } else {
+                                pageIsBlank = true
+                                blankOrEmptyPages++
+                            }
+                        } else if (pageRegionsOcrProcessed > 0 && rawRecognizedWords.isEmpty()) {
+                            // Mixed page had text-bearing image regions processed by OCR, yet OCR returned 0 words
+                            pageHadZeroWordsDespiteContent = true
+                            zeroWordOcrPages.add(pageIndex)
                         }
                     } else {
                         val builtLines = OcrMixedContentMerger.buildLinesFromWords(wordsToEmbed)
                         val wordConfs = wordsToEmbed.mapNotNull { it.confidence }
+                        pageAvgConf = if (pageResultConfidences.isNotEmpty()) {
+                            pageResultConfidences.average().toFloat()
+                        } else if (wordConfs.isNotEmpty()) {
+                            wordConfs.average().toFloat()
+                        } else {
+                            null
+                        }
+                        if (pageAvgConf != null && pageAvgConf < LOW_CONFIDENCE_WARNING_THRESHOLD) {
+                            pageLowConfWarning = true
+                            lowConfidencePages.add(pageIndex)
+                        }
+
                         val pageResultToEmbed = OcrPageResult(
                             pageIndex = pageIndex,
                             fullText = builtLines.joinToString("\n") { it.text }.ifBlank {
@@ -703,31 +792,51 @@ class OcrPdfOperation(
                             },
                             words = wordsToEmbed,
                             lines = builtLines,
-                            averageConfidence = if (pageResultConfidences.isNotEmpty()) {
-                                pageResultConfidences.average().toFloat()
-                            } else if (wordConfs.isNotEmpty()) {
-                                wordConfs.average().toFloat()
-                            } else {
-                                null
-                            },
+                            averageConfidence = pageAvgConf,
                             detectedScripts = allDetectedScripts.distinctBy { it.scriptName },
-                            appliedModelCodes = modelsForPage.map { it.code }
+                            appliedModelCodes = modelsForPage.map { it.code },
+                            variantsAttempted = pageVariantsAttempted.coerceAtLeast(1)
                         )
-                        val embeddedCount = textLayerWriter.embedInvisibleTextLayer(
+                        embeddedOnPage = textLayerWriter.embedInvisibleTextLayer(
                             document = doc,
                             page = doc.getPage(pageIndex),
                             pageResult = pageResultToEmbed,
                             fontBundle = fontBundle
                         )
-                        totalRecognizedWords += embeddedCount
+                        totalRecognizedWords += embeddedOnPage
                         pageResultToEmbed.averageConfidence?.let { pageConfidences.add(it) }
-                        if (verificationSampleTokens.size < 10) {
-                            wordsToEmbed
-                                .map { it.text.trim() }
-                                .firstOrNull { token -> token.length >= 2 && token.none { it.isISOControl() } }
-                                ?.let { verificationSampleTokens.add(it) }
+
+                        val pageOcrTokens = wordsToEmbed
+                            .map { it.text.trim() }
+                            .filter { token -> token.length >= 2 && token.none { it.isISOControl() } && token.any { it.isLetterOrDigit() } }
+                            .distinct()
+                            .take(3)
+                        if (pageOcrTokens.isNotEmpty()) {
+                            if (verificationSampleTokens.size < 10) {
+                                verificationSampleTokens.add(pageOcrTokens.first())
+                            }
+                            perPageVerificationTokens.getOrPut(pageIndex) { mutableListOf() }.addAll(pageOcrTokens)
                         }
                     }
+
+                    perPageDiagnostics.add(
+                        OcrPageDiagnostics(
+                            pageIndex = pageIndex,
+                            requiredOcr = true,
+                            isBlankPage = pageIsBlank,
+                            candidateRegionsDetected = pageCandidateRegionsDetected,
+                            candidateRegionsRejected = pageCandidateRegionsRejected,
+                            regionsOcrProcessed = pageRegionsOcrProcessed,
+                            recognitionVariantsAttempted = pageVariantsAttempted,
+                            wordsRecognizedCount = rawRecognizedWords.size,
+                            wordsEmbeddedCount = embeddedOnPage,
+                            duplicateEmbeddedWordsSkipped = mergeResult.duplicateEmbeddedWordsSkipped,
+                            averageConfidence = pageAvgConf,
+                            appliedOrientationCorrectionDegrees = pageAppliedRotationDeg,
+                            hadZeroWordsDespiteVisibleContent = pageHadZeroWordsDespiteContent,
+                            lowConfidenceWarning = pageLowConfWarning
+                        )
+                    )
                 }
 
                 currentCoroutineContext().ensureActive()
@@ -753,12 +862,26 @@ class OcrPdfOperation(
                     manualModels
                 }
 
-                val uncertaintyNote = if (uncertainPages.isNotEmpty()) {
+                val warningNotes = mutableListOf<String>()
+                if (uncertainPages.isNotEmpty()) {
                     val pageNums = uncertainPages.map { it + 1 }.joinToString(", ")
-                    "Automatic detection was uncertain on page(s) $pageNums; you can retry with manual language selection."
-                } else {
-                    null
+                    warningNotes.add(
+                        "Automatic script detection was uncertain on page(s) $pageNums; retry with manual language selection for best accuracy."
+                    )
                 }
+                if (zeroWordOcrPages.isNotEmpty()) {
+                    val pageNums = zeroWordOcrPages.map { it + 1 }.joinToString(", ")
+                    warningNotes.add(
+                        "OCR found no recognizable words despite visible content on page(s) $pageNums; check selected language(s) or try manual selection."
+                    )
+                }
+                if (lowConfidencePages.isNotEmpty()) {
+                    val pageNums = lowConfidencePages.map { it + 1 }.joinToString(", ")
+                    warningNotes.add(
+                        "Low OCR confidence on page(s) $pageNums; verify recognized text or retry with specific manual language packs."
+                    )
+                }
+                val uncertaintyNote = warningNotes.takeIf { it.isNotEmpty() }?.joinToString(" ")
 
                 val hwDesc = handwritingProvider.descriptor
                 val summary = OcrJobSummary(
@@ -777,7 +900,15 @@ class OcrPdfOperation(
                     regionsOcrProcessed = regionsOcrProcessed,
                     duplicateEmbeddedWordsSkipped = duplicateEmbeddedWordsSkipped,
                     handwritingSupported = hwDesc.isAvailableOffline,
-                    handwritingStatusNote = hwDesc.statusSummary
+                    handwritingStatusNote = hwDesc.statusSummary,
+                    pagesRequiringOcr = pagesNeedingOcr.size,
+                    candidateRegionsDetected = totalCandidateRegionsDetected,
+                    candidateRegionsRejected = totalCandidateRegionsRejected,
+                    recognitionVariantsAttempted = totalRecognitionVariantsAttempted,
+                    zeroWordOcrPages = zeroWordOcrPages,
+                    lowConfidencePages = lowConfidencePages,
+                    wordsEmbeddedCount = totalRecognizedWords,
+                    perPageDiagnostics = perPageDiagnostics
                 )
 
                 val requireSearchableText = totalRecognizedWords > 0 || embeddedPreservedPages > 0
@@ -793,7 +924,8 @@ class OcrPdfOperation(
                             expectedPageRotations = expectedRotations,
                             expectedPageDimensions = expectedDimensions,
                             requireSearchableTextLayer = requireSearchableText,
-                            expectedSearchableTokens = verificationSampleTokens.distinct()
+                            expectedSearchableTokens = verificationSampleTokens.distinct(),
+                            expectedPerPageSearchableTokens = perPageVerificationTokens.mapValues { (_, list) -> list.distinct() }
                         )
                     )
                 )
@@ -914,35 +1046,85 @@ class OcrPdfOperation(
         return CroppedRegionBitmap(bitmap = crop, paddedNormalizedBox = paddedNorm)
     }
 
+    private fun resolveRecommendedRotation(det: com.example.foliodesk.core.shared.ocr.OcrPageScriptDetection): Int {
+        val normRot = OcrAutoDetectionPipeline.normalizeRightAngle(det.rotateDegrees)
+        if (normRot == 0) return 0
+        return if (det.orientationConfidence >= OcrAutoDetectionPipeline.MIN_OSD_ORIENTATION_CONFIDENCE) {
+            normRot
+        } else {
+            0
+        }
+    }
+
     /**
-     * Runs recognition for a page or region using the planned models and deduplicates any spatially
-     * overlapping word detections in visual reading order.
+     * Runs recognition for a page or region using the planned models (partitioned into memory-safe
+     * sequential batches when > 3 models are requested), optionally rotating ONLY the recognition
+     * bitmap for OSD orientation correction and remapping recognized coordinates back into the
+     * original upright image space before text-aware deduplication.
      */
     private suspend fun recognizePageWithModels(
         pageIndex: Int,
         models: List<OcrModelDefinition>,
         tessdataParentPath: String,
-        imageHandle: AndroidBitmapOcrImageHandle
+        bitmap: Bitmap,
+        appliedClockwiseRotationDegrees: Int = 0
     ): OcrProcessingResult {
-        val result = ocrEngine.recognizePage(
-            OcrProcessingRequest(
-                pageIndex = pageIndex,
+        val normRot = OcrAutoDetectionPipeline.normalizeRightAngle(appliedClockwiseRotationDegrees)
+        val rotatedPrepared = OcrImagePreprocessor.rotateBitmapClockwise(bitmap, normRot)
+        return try {
+            val batches = OcrAutoDetectionPipeline.partitionModelsIntoSafeBatches(
                 models = models,
-                tessdataParentPath = tessdataParentPath,
-                imageHandle = imageHandle
+                maxConcurrentPerInit = OcrAutoDetectionPipeline.MAX_CONCURRENT_MODELS_PER_INIT
             )
-        )
-        return when (result) {
-            is OcrProcessingResult.Failure -> result
-            is OcrProcessingResult.Success -> {
-                val deduped: OcrPageResult = OcrAutoDetectionPipeline.deduplicateAndMergeWords(
-                    pageIndex = pageIndex,
-                    passWordLists = listOf(result.pageResult.words),
-                    detectedScripts = result.pageResult.detectedScripts,
-                    appliedModelCodes = models.map { it.code }
-                )
-                OcrProcessingResult.Success(deduped)
+            if (batches.isEmpty()) {
+                return OcrProcessingResult.Failure("No OCR models provided for recognition.", recoverable = true)
             }
+
+            val handle = AndroidBitmapOcrImageHandle(rotatedPrepared.bitmap)
+            val passWordLists = mutableListOf<List<OcrTextWord>>()
+            val collectedScripts = mutableListOf<OcrDetectedScript>()
+            var totalVariants = 0
+
+            for (batch in batches) {
+                currentCoroutineContext().ensureActive()
+                when (
+                    val res = ocrEngine.recognizePage(
+                        OcrProcessingRequest(
+                            pageIndex = pageIndex,
+                            models = batch,
+                            tessdataParentPath = tessdataParentPath,
+                            imageHandle = handle
+                        )
+                    )
+                ) {
+                    is OcrProcessingResult.Failure -> return res
+                    is OcrProcessingResult.Success -> {
+                        totalVariants += res.pageResult.variantsAttempted
+                        collectedScripts.addAll(res.pageResult.detectedScripts)
+                        val wordsInOriginalOrientation = if (normRot != 0) {
+                            OcrAutoDetectionPipeline.remapWordsFromRotatedImage(
+                                words = res.pageResult.words,
+                                appliedClockwiseRotationDegrees = normRot
+                            )
+                        } else {
+                            res.pageResult.words
+                        }
+                        passWordLists.add(wordsInOriginalOrientation)
+                    }
+                }
+            }
+
+            val deduped: OcrPageResult = OcrAutoDetectionPipeline.deduplicateAndMergeWords(
+                pageIndex = pageIndex,
+                passWordLists = passWordLists,
+                detectedScripts = collectedScripts.distinctBy { it.scriptName },
+                appliedModelCodes = models.map { it.code },
+                mergeVariantPasses = batches.size > 1,
+                variantsAttempted = totalVariants.coerceAtLeast(1)
+            )
+            OcrProcessingResult.Success(deduped)
+        } finally {
+            rotatedPrepared.recycleIfOwned()
         }
     }
 
@@ -1020,6 +1202,7 @@ class OcrPdfOperation(
 
     companion object {
         const val MIN_EMBEDDED_NON_WHITESPACE_CHARS = 12
+        const val LOW_CONFIDENCE_WARNING_THRESHOLD = 55f
         private const val MAX_OCR_DIMENSION_PX = 2000
 
         fun hasMeaningfulEmbeddedText(rawText: String): Boolean {

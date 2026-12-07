@@ -222,12 +222,12 @@ fun OcrPdfConfigPanel(
                     }
                 }
 
-                // Option A: Auto-detect (Recommended, default)
+                // Option A: Auto-detect writing scripts (Recommended, default)
                 OcrModeOptionRow(
                     selected = languageMode == OcrLanguageMode.AUTO_DETECT,
-                    title = "Auto-detect supported languages",
+                    title = "Auto-detect writing scripts",
                     badge = "Recommended",
-                    subtitle = "Automatically detects document scripts and mixed-language pages.",
+                    subtitle = "Automatically identifies writing scripts (e.g. Latin, Bengali, Devanagari). Choose languages manually for exact language accuracy within a script.",
                     enabled = !isRunning,
                     onClick = { onSelectMode(OcrLanguageMode.AUTO_DETECT) },
                     modifier = Modifier.testTag("ocr_mode_auto")
@@ -238,7 +238,7 @@ fun OcrPdfConfigPanel(
                     selected = languageMode == OcrLanguageMode.MANUAL,
                     title = "Choose languages manually",
                     badge = null,
-                    subtitle = "Pick one or more languages from ${OcrLanguageCatalog.allLanguages.size} supported languages.",
+                    subtitle = "Pick exact language(s) from ${OcrLanguageCatalog.allLanguages.size} supported languages (best for specific Latin/regional languages).",
                     enabled = !isRunning,
                     onClick = { onSelectMode(OcrLanguageMode.MANUAL) },
                     modifier = Modifier.testTag("ocr_mode_manual")
@@ -1204,6 +1204,14 @@ fun OcrSummaryResultCard(
                             text = "Regions scanned: ${summary.regionsOcrProcessed} · Duplicate digital words skipped: ${summary.duplicateEmbeddedWordsSkipped}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (summary.zeroWordOcrPages.isNotEmpty()) {
+                        val pagesText = summary.zeroWordOcrPages.joinToString(", ") { (it + 1).toString() }
+                        Text(
+                            text = "Zero-word OCR pages with visible content: $pagesText",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = FolioTheme.extended.notice
                         )
                     }
                     if (summary.detectedScripts.isNotEmpty()) {

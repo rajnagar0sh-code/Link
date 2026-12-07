@@ -173,8 +173,8 @@ class Phase25ViewerGesturesSelectionAndLayoutsRobolectricTest {
 
     @Test
     fun `zoom coordinator scales smoothly from gesture-start baseline across 0_5x to 8x with bounded frame steps and zero overshoot`() {
-        assertEquals("Phase 3.2.1", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.2.1-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("Phase 3.2.2", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.3.2.2-dev", BrandIdentity.VERSION_LABEL)
 
         val coordinator = PdfZoomGestureCoordinator(initialZoom = 1.0f)
         coordinator.updateGeometry(1080f, 1600f, 595, 842, PdfPanClampMode.FULL_2D)

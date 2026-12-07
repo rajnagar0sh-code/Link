@@ -226,7 +226,8 @@ class PdfBoxOutputVerifier(
                 val needsTextVerification = expectedCheck?.requireSearchableTextLayer == true ||
                     expectedCheck?.requireNonEmptyText == true ||
                     expectedCheck?.expectedNormalizedContent != null ||
-                    expectedCheck?.requireNoReplacementGlyphs == true
+                    expectedCheck?.requireNoReplacementGlyphs == true ||
+                    expectedCheck?.expectedPerPageSearchableTokens?.isNotEmpty() == true
 
                 if (needsTextVerification) {
                     val stripper = PDFTextStripper().apply { sortByPosition = true }
@@ -258,6 +259,39 @@ class PdfBoxOutputVerifier(
                             return OutputVerificationResult.VerificationFailed(
                                 "PDF text verification failed: expected Unicode text token not extractable from output."
                             )
+                        }
+                    }
+
+                    val perPageTokens = expectedCheck?.expectedPerPageSearchableTokens.orEmpty()
+                    if (perPageTokens.isNotEmpty()) {
+                        for ((pageIdx, tokensForPage) in perPageTokens) {
+                            val nonBlankTokens = tokensForPage.filter { it.isNotBlank() }
+                            if (nonBlankTokens.isEmpty()) continue
+                            if (pageIdx !in 0 until actualPages) {
+                                return OutputVerificationResult.VerificationFailed(
+                                    "Per-page text verification failed: expected page ${pageIdx + 1} out of range ($actualPages pages)."
+                                )
+                            }
+                            val pageStripper = PDFTextStripper().apply {
+                                sortByPosition = true
+                                startPage = pageIdx + 1
+                                endPage = pageIdx + 1
+                            }
+                            val pageText = runCatching { pageStripper.getText(doc) }.getOrDefault("")
+                            if (pageText.contains('\uFFFD')) {
+                                return OutputVerificationResult.VerificationFailed(
+                                    "PDF text verification failed on page ${pageIdx + 1}: Unicode replacement character corruption detected."
+                                )
+                            }
+                            val normalizedPage = Normalizer.normalize(pageText, Normalizer.Form.NFC).lowercase()
+                            val missingOnPage = nonBlankTokens.firstOrNull { tok ->
+                                !normalizedPage.contains(Normalizer.normalize(tok, Normalizer.Form.NFC).lowercase())
+                            }
+                            if (missingOnPage != null) {
+                                return OutputVerificationResult.VerificationFailed(
+                                    "Per-page text verification failed on page ${pageIdx + 1}: expected searchable token missing from page text layer."
+                                )
+                            }
                         }
                     }
 

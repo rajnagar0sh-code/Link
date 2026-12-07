@@ -279,7 +279,7 @@ class PdfPageRegionAnalyzer(
         }
 
         val rowBuffer = IntArray(w)
-        val bgLuminance = estimateOuterMarginBackgroundLuminance(
+        val bgRgb = estimateOuterMarginBackgroundRgb(
             bitmap = pageBitmap,
             rowBuffer = rowBuffer,
             sampleStep = sampleStep,
@@ -289,6 +289,10 @@ class PdfPageRegionAnalyzer(
             maskRight = maskRight,
             maskBottom = maskBottom
         )
+        val bgR = (bgRgb shr 16) and 0xFF
+        val bgG = (bgRgb shr 8) and 0xFF
+        val bgB = bgRgb and 0xFF
+        val bgLuminance = (bgR * 299 + bgG * 587 + bgB * 114) / 1000
 
         val cellTotal = IntArray(cellCount)
         val cellNonBg = IntArray(cellCount)
@@ -297,9 +301,17 @@ class PdfPageRegionAnalyzer(
         val cellMultiEdgeScanlines = IntArray(cellCount)
         val cellMinLum = IntArray(cellCount) { 255 }
         val cellMaxLum = IntArray(cellCount) { 0 }
+        val cellMinR = IntArray(cellCount) { 255 }
+        val cellMaxR = IntArray(cellCount) { 0 }
+        val cellMinG = IntArray(cellCount) { 255 }
+        val cellMaxG = IntArray(cellCount) { 0 }
+        val cellMinB = IntArray(cellCount) { 255 }
+        val cellMaxB = IntArray(cellCount) { 0 }
 
         val sampledColCount = (w + sampleStep - 1) / sampleStep
-        val prevRowLum = IntArray(sampledColCount) { -1 }
+        val prevRowR = IntArray(sampledColCount) { -1 }
+        val prevRowG = IntArray(sampledColCount) { -1 }
+        val prevRowB = IntArray(sampledColCount) { -1 }
         val rowCellEdgeCounts = IntArray(gridCols)
 
         var y = 0
@@ -309,59 +321,91 @@ class PdfPageRegionAnalyzer(
             val rowBase = gy * gridCols
             rowCellEdgeCounts.fill(0)
 
-            var prevLum = -1
+            var prevR = -1
+            var prevG = -1
+            var prevB = -1
             var colIdx = 0
             var x = 0
             while (x < w) {
                 if (isInsideAnyMask(x, y, maskCount, maskLeft, maskTop, maskRight, maskBottom)) {
                     // Reset edge state across mask boundaries so masked digital text creates zero fake edges
-                    prevLum = -1
-                    prevRowLum[colIdx] = -1
+                    prevR = -1
+                    prevG = -1
+                    prevB = -1
+                    prevRowR[colIdx] = -1
+                    prevRowG[colIdx] = -1
+                    prevRowB[colIdx] = -1
                 } else {
                     val pixel = rowBuffer[x]
-                    val lum = ((pixel shr 16 and 0xFF) * 299 +
-                        (pixel shr 8 and 0xFF) * 587 +
-                        (pixel and 0xFF) * 114) / 1000
+                    val r = (pixel shr 16) and 0xFF
+                    val g = (pixel shr 8) and 0xFF
+                    val b = pixel and 0xFF
+                    val lum = (r * 299 + g * 587 + b * 114) / 1000
                     val gx = ((x.toLong() * gridCols) / w).toInt().coerceIn(0, gridCols - 1)
                     val cellIdx = rowBase + gx
 
                     cellTotal[cellIdx]++
                     if (lum < cellMinLum[cellIdx]) cellMinLum[cellIdx] = lum
                     if (lum > cellMaxLum[cellIdx]) cellMaxLum[cellIdx] = lum
-                    if (abs(lum - bgLuminance) >= VISUAL_BG_CONTRAST_DELTA) {
+                    if (r < cellMinR[cellIdx]) cellMinR[cellIdx] = r
+                    if (r > cellMaxR[cellIdx]) cellMaxR[cellIdx] = r
+                    if (g < cellMinG[cellIdx]) cellMinG[cellIdx] = g
+                    if (g > cellMaxG[cellIdx]) cellMaxG[cellIdx] = g
+                    if (b < cellMinB[cellIdx]) cellMinB[cellIdx] = b
+                    if (b > cellMaxB[cellIdx]) cellMaxB[cellIdx] = b
+
+                    val bgChannelDelta = max(abs(r - bgR), max(abs(g - bgG), abs(b - bgB)))
+                    if (abs(lum - bgLuminance) >= VISUAL_BG_CONTRAST_DELTA ||
+                        bgChannelDelta >= VISUAL_BG_CONTRAST_DELTA
+                    ) {
                         cellNonBg[cellIdx]++
                     }
 
-                    if (prevLum >= 0 && abs(lum - prevLum) >= VISUAL_EDGE_DELTA) {
-                        cellHorizEdges[cellIdx]++
-                        rowCellEdgeCounts[gx]++
+                    if (prevR >= 0) {
+                        val hDelta = max(abs(r - prevR), max(abs(g - prevG), abs(b - prevB)))
+                        if (hDelta >= VISUAL_EDGE_DELTA) {
+                            cellHorizEdges[cellIdx]++
+                            rowCellEdgeCounts[gx]++
+                        }
                     }
-                    val upLum = prevRowLum[colIdx]
-                    if (upLum >= 0 && abs(lum - upLum) >= VISUAL_EDGE_DELTA) {
-                        cellVertEdges[cellIdx]++
+                    val upR = prevRowR[colIdx]
+                    if (upR >= 0) {
+                        val vDelta = max(abs(r - upR), max(abs(g - prevRowG[colIdx]), abs(b - prevRowB[colIdx])))
+                        if (vDelta >= VISUAL_EDGE_DELTA) {
+                            cellVertEdges[cellIdx]++
+                        }
                     }
 
-                    prevLum = lum
-                    prevRowLum[colIdx] = lum
+                    prevR = r
+                    prevG = g
+                    prevB = b
+                    prevRowR[colIdx] = r
+                    prevRowG[colIdx] = g
+                    prevRowB[colIdx] = b
                 }
                 colIdx++
                 x += sampleStep
             }
 
             for (gx in 0 until gridCols) {
-                if (rowCellEdgeCounts[gx] >= 2) {
+                if (rowCellEdgeCounts[gx] >= 3) {
                     cellMultiEdgeScanlines[rowBase + gx]++
                 }
             }
             y += sampleStep
         }
 
-        // Determine active cells with text/ink-like contrast & interior edges
+        // Determine active cells with text/ink-like luminance OR RGB channel contrast & interior edges
         val activeGrid = BooleanArray(cellCount)
         for (idx in 0 until cellCount) {
             val total = cellTotal[idx]
             if (total < 3) continue
-            val localContrast = cellMaxLum[idx] - cellMinLum[idx]
+            val lumContrast = cellMaxLum[idx] - cellMinLum[idx]
+            val rgbContrast = max(
+                cellMaxR[idx] - cellMinR[idx],
+                max(cellMaxG[idx] - cellMinG[idx], cellMaxB[idx] - cellMinB[idx])
+            )
+            val localContrast = max(lumContrast, rgbContrast)
             val horiz = cellHorizEdges[idx]
             val vert = cellVertEdges[idx]
             val totalEdges = horiz + vert
@@ -369,13 +413,12 @@ class PdfPageRegionAnalyzer(
             val nonBgRatio = cellNonBg[idx].toFloat() / total.toFloat()
             val multiScanlines = cellMultiEdgeScanlines[idx]
 
-            // Requires genuine local contrast (handles white, tinted, and dark-panel backgrounds alike)
-            // plus stroke/edge activity (filters flat uniform fills & blank margins)
+            // Requires genuine local luminance or colour-channel contrast plus stroke/edge activity
             val hasStrongLocalInk = localContrast >= VISUAL_BG_CONTRAST_DELTA &&
                 (
-                    (edgeRatio >= 0.025f && totalEdges >= 2) ||
+                    (edgeRatio >= 0.032f && totalEdges >= 3) ||
                         (multiScanlines >= 2) ||
-                        (nonBgRatio in 0.015f..0.985f && edgeRatio >= 0.018f && totalEdges >= 2)
+                        (nonBgRatio in 0.015f..0.985f && edgeRatio >= 0.022f && totalEdges >= 3)
                     )
             if (hasStrongLocalInk) {
                 activeGrid[idx] = true
@@ -479,8 +522,7 @@ class PdfPageRegionAnalyzer(
                 val interiorRatio = if (interiorTotal > 0) interiorActive.toFloat() / interiorTotal.toFloat() else 0f
                 val borderLikelyHollow = interiorTotal >= 4 &&
                     interiorRatio < 0.08f &&
-                    compMultiScanlines < 4 &&
-                    min(compHorizEdges, compVertEdges).toFloat() / max(1, compTotalSamples) < 0.015f
+                    compMultiScanlines < 4
                 if (borderLikelyHollow) {
                     continue
                 }
@@ -551,18 +593,31 @@ class PdfPageRegionAnalyzer(
     }
 
     /**
-     * Fast luminance contrast + stroke-edge transition heuristic to avoid wasting OCR on flat solid
-     * fills, blank margins, smooth gradients, divider rules, or tiny decorative icons while always
-     * keeping printed text, screenshots, photographs with text, light text on dark panels, and handwritten notes.
+     * Multi-channel colour-aware contrast + stroke-edge transition heuristic.
+     *
+     * Retains:
+     * - Dark text on light backgrounds,
+     * - Coloured text (blue hyperlinks, purple headings, cyan links, tinted cards) whose RGB channel
+     *   or chroma contrast is strong even when grayscale luminance contrast is modest,
+     * - Light / light-blue text on dark headers or panels,
+     * - Small text located close to top/bottom/left/right region boundaries (uses a minimal 1–2px
+     *   border trim instead of an aggressive 10% crop inset).
+     *
+     * Rejects:
+     * - Genuinely blank regions,
+     * - Solid flat coloured blocks/banners (even with outer crop padding),
+     * - Smooth colour gradients,
+     * - Thin 1-axis divider rules,
+     * - Hollow empty border frames with no text-stroke complexity.
      */
     fun hasLikelyTextContent(bitmap: Bitmap): Boolean {
         val w = bitmap.width
         val h = bitmap.height
         if (w < MIN_OCR_REGION_WIDTH_PX || h < MIN_OCR_REGION_HEIGHT_PX) return false
 
-        // Inset sampling region to exclude crop-padding margins around solid decorative banners/blocks
-        val insetX = if (w > 32) min(max(8, w / 10), w / 4) else 0
-        val insetY = if (h > 24) min(max(8, h / 10), h / 4) else 0
+        // Minimal 1-2px outer border trim preserves text near region edges without dropping 10%-25% margins
+        val insetX = if (w > 32) 2 else 0
+        val insetY = if (h > 20) 2 else 0
         val startX = insetX
         val endX = (w - insetX).coerceAtLeast(startX + 1)
         val startY = insetY
@@ -570,61 +625,242 @@ class PdfPageRegionAnalyzer(
         val innerW = endX - startX
         val innerH = endY - startY
 
-        val stepX = max(1, innerW / 96)
-        val stepY = max(1, innerH / 96)
+        val stepX = max(1, innerW / 128)
+        val stepY = max(1, innerH / 128)
+        val sampledCols = (innerW + stepX - 1) / stepX
+        val sampledRows = (innerH + stepY - 1) / stepY
+        val sampleCount = sampledRows * sampledCols
+        if (sampleCount == 0) return false
+
+        val rowBuffer = IntArray(w)
+        val gridR = IntArray(sampleCount)
+        val gridG = IntArray(sampleCount)
+        val gridB = IntArray(sampleCount)
 
         var minLum = 255
         var maxLum = 0
-        var strongHorizontalEdges = 0
-        var strongVerticalEdges = 0
-        var totalSamples = 0
-        var inkLikePixels = 0
+        var minR = 255
+        var maxR = 0
+        var minG = 255
+        var maxG = 0
+        var minB = 255
+        var maxB = 0
 
-        val rowLums = IntArray((innerW + stepX - 1) / stepX)
-        var prevRowPopulated = false
-
+        var rIdx = 0
         var y = startY
-        while (y < endY) {
-            var prevLum = -1
-            var col = 0
+        while (y < endY && rIdx < sampledRows) {
+            bitmap.getPixels(rowBuffer, 0, w, 0, y, w, 1)
+            val rowOffset = rIdx * sampledCols
+            var cIdx = 0
             var x = startX
-            while (x < endX) {
-                val pixel = bitmap.getPixel(x, y)
-                val lum = (Color.red(pixel) * 299 + Color.green(pixel) * 587 + Color.blue(pixel) * 114) / 1000
+            while (x < endX && cIdx < sampledCols) {
+                val pixel = rowBuffer[x]
+                val r = (pixel shr 16) and 0xFF
+                val g = (pixel shr 8) and 0xFF
+                val b = pixel and 0xFF
+                val lum = (r * 299 + g * 587 + b * 114) / 1000
+                gridR[rowOffset + cIdx] = r
+                gridG[rowOffset + cIdx] = g
+                gridB[rowOffset + cIdx] = b
+
                 if (lum < minLum) minLum = lum
                 if (lum > maxLum) maxLum = lum
-                if (lum < 210) inkLikePixels++
+                if (r < minR) minR = r
+                if (r > maxR) maxR = r
+                if (g < minG) minG = g
+                if (g > maxG) maxG = g
+                if (b < minB) minB = b
+                if (b > maxB) maxB = b
 
-                if (prevLum >= 0 && abs(lum - prevLum) >= EDGE_LUM_DELTA) {
-                    strongHorizontalEdges++
-                }
-                if (prevRowPopulated && col < rowLums.size && abs(lum - rowLums[col]) >= EDGE_LUM_DELTA) {
-                    strongVerticalEdges++
-                }
-                if (col < rowLums.size) {
-                    rowLums[col] = lum
-                }
-                prevLum = lum
-                totalSamples++
-                col++
+                cIdx++
                 x += stepX
             }
-            prevRowPopulated = true
+            rIdx++
             y += stepY
         }
 
-        if (totalSamples == 0) return false
-        val contrastSpan = maxLum - minLum
-        if (contrastSpan < MIN_CONTRAST_SPAN) return false
+        val lumSpan = maxLum - minLum
+        val channelSpan = max(maxR - minR, max(maxG - minG, maxB - minB))
+        if (max(lumSpan, channelSpan) < MIN_CONTRAST_SPAN) return false
 
-        val edgeRatio = (strongHorizontalEdges + strongVerticalEdges).toFloat() / totalSamples.toFloat()
-        val inkRatio = inkLikePixels.toFloat() / totalSamples.toFloat()
+        // Estimate dominant background RGB per row via 8x8x8 quantized histogram so mixed
+        // dark-header + light-body webpage crops each compare against their local band background.
+        val binCounts = IntArray(512)
+        val binSumR = IntArray(512)
+        val binSumG = IntArray(512)
+        val binSumB = IntArray(512)
+        val touchedBins = IntArray(sampledCols)
 
-        // Blank paper (almost no ink & no edges) or completely solid flat color block (no interior edges)
-        if (inkRatio < 0.002f && edgeRatio < 0.004f) return false
-        // Reject pure 1-axis divider lines (text/handwriting always produces edges in both X and Y)
+        var strongHorizontalEdges = 0
+        var strongVerticalEdges = 0
+        var rowsWithTextRuns = 0
+        var interiorHorizEdges = 0
+        val interiorMinCol = (sampledCols * 0.12f).toInt()
+        val interiorMaxCol = (sampledCols * 0.88f).toInt().coerceAtLeast(interiorMinCol + 1)
+        val sharpStepThreshold = max(10, EDGE_CHANNEL_DELTA / 2)
+        val isFgGrid = BooleanArray(sampleCount)
+
+        for (row in 0 until sampledRows) {
+            val rowOff = row * sampledCols
+            var touchedCount = 0
+            var bestBin = 0
+            var bestCount = 0
+            for (col in 0 until sampledCols) {
+                val r = gridR[rowOff + col]
+                val g = gridG[rowOff + col]
+                val b = gridB[rowOff + col]
+                val bin = ((r shr 5) shl 6) or ((g shr 5) shl 3) or (b shr 5)
+                val nextCount = binCounts[bin] + 1
+                if (nextCount == 1) touchedBins[touchedCount++] = bin
+                binCounts[bin] = nextCount
+                binSumR[bin] += r
+                binSumG[bin] += g
+                binSumB[bin] += b
+                if (nextCount > bestCount) {
+                    bestCount = nextCount
+                    bestBin = bin
+                }
+            }
+            val bgR = if (bestCount > 0) binSumR[bestBin] / bestCount else 255
+            val bgG = if (bestCount > 0) binSumG[bestBin] / bestCount else 255
+            val bgB = if (bestCount > 0) binSumB[bestBin] / bestCount else 255
+            for (t in 0 until touchedCount) {
+                val bin = touchedBins[t]
+                binCounts[bin] = 0
+                binSumR[bin] = 0
+                binSumG[bin] = 0
+                binSumB[bin] = 0
+            }
+
+            // Hysteresis-based sharp ink-run counting:
+            // - Anti-aliased solid padded logos produce at most 1–2 runs/row -> rejected
+            // - Hollow empty border frames produce at most 2 runs/row -> rejected
+            // - Smooth gradients have hDelta < sharpStepThreshold -> rejected
+            // - Horizontal dividers produce at most 1 run/row -> rejected
+            // - Printed/coloured/near-edge/light-on-dark text produces >= 4 sharp narrow runs/row -> accepted
+            var inFg = false
+            var runStartCol = 0
+            var runHasSharpEdge = false
+            var sharpNarrowRuns = 0
+            val maxGlyphRunCols = max(4, (sampledCols * 0.35f).toInt())
+
+            for (col in 0 until sampledCols) {
+                val r = gridR[rowOff + col]
+                val g = gridG[rowOff + col]
+                val b = gridB[rowOff + col]
+
+                val hDelta = if (col > 0) {
+                    val prevIdx = rowOff + col - 1
+                    max(abs(r - gridR[prevIdx]), max(abs(g - gridG[prevIdx]), abs(b - gridB[prevIdx])))
+                } else {
+                    0
+                }
+                if (hDelta >= EDGE_CHANNEL_DELTA) {
+                    strongHorizontalEdges++
+                    if (col in interiorMinCol until interiorMaxCol) {
+                        interiorHorizEdges++
+                    }
+                }
+                if (row > 0) {
+                    val upIdx = (row - 1) * sampledCols + col
+                    val vDelta = max(abs(r - gridR[upIdx]), max(abs(g - gridG[upIdx]), abs(b - gridB[upIdx])))
+                    if (vDelta >= EDGE_CHANNEL_DELTA) {
+                        strongVerticalEdges++
+                    }
+                }
+
+                val bgDelta = max(abs(r - bgR), max(abs(g - bgG), abs(b - bgB)))
+                val nextInFg = if (!inFg) bgDelta >= EDGE_CHANNEL_DELTA else bgDelta >= sharpStepThreshold
+                isFgGrid[rowOff + col] = nextInFg
+
+                if (!inFg && nextInFg) {
+                    inFg = true
+                    runStartCol = col
+                    runHasSharpEdge = hDelta >= sharpStepThreshold || (col == 0 && bgDelta >= EDGE_CHANNEL_DELTA)
+                } else if (inFg && nextInFg) {
+                    if (hDelta >= sharpStepThreshold) runHasSharpEdge = true
+                } else if (inFg && !nextInFg) {
+                    val runLen = col - runStartCol
+                    if (hDelta >= sharpStepThreshold) runHasSharpEdge = true
+                    if (runHasSharpEdge && runLen <= maxGlyphRunCols) {
+                        sharpNarrowRuns++
+                    }
+                    inFg = false
+                }
+            }
+            if (inFg) {
+                val runLen = sampledCols - runStartCol
+                if (runHasSharpEdge && runLen <= maxGlyphRunCols) {
+                    sharpNarrowRuns++
+                }
+            }
+
+            if (sharpNarrowRuns >= 4) {
+                rowsWithTextRuns++
+            }
+        }
+
+        // Reject pure 1-axis divider lines (text always creates transitions in both X and Y)
         if (min(strongHorizontalEdges, strongVerticalEdges) < 2) return false
-        return edgeRatio >= MIN_EDGE_DENSITY_RATIO
+
+        // Primary path: upright horizontal text (dark, coloured, light-on-dark, small, or near-edge)
+        if (rowsWithTextRuns >= 2) {
+            return true
+        }
+
+        // Secondary path: 90°-rotated vertical text (glyph strokes alternate vertically along columns).
+        // Require interior horizontal edge activity so horizontal table dividers inside a border are rejected.
+        if (interiorHorizEdges >= 4) {
+            var colsWithTextRuns = 0
+            val maxVertGlyphRunRows = max(4, (sampledRows * 0.35f).toInt())
+            for (col in 0 until sampledCols) {
+                var inFg = false
+                var runStartRow = 0
+                var runHasSharpEdge = false
+                var sharpNarrowVertRuns = 0
+                for (row in 0 until sampledRows) {
+                    val idx = row * sampledCols + col
+                    val vDelta = if (row > 0) {
+                        val upIdx = (row - 1) * sampledCols + col
+                        max(
+                            abs(gridR[idx] - gridR[upIdx]),
+                            max(abs(gridG[idx] - gridG[upIdx]), abs(gridB[idx] - gridB[upIdx]))
+                        )
+                    } else {
+                        0
+                    }
+                    val nextInFg = isFgGrid[idx]
+                    if (!inFg && nextInFg) {
+                        inFg = true
+                        runStartRow = row
+                        runHasSharpEdge = vDelta >= sharpStepThreshold
+                    } else if (inFg && nextInFg) {
+                        if (vDelta >= sharpStepThreshold) runHasSharpEdge = true
+                    } else if (inFg && !nextInFg) {
+                        val runLen = row - runStartRow
+                        if (vDelta >= sharpStepThreshold) runHasSharpEdge = true
+                        if (runHasSharpEdge && runLen <= maxVertGlyphRunRows) {
+                            sharpNarrowVertRuns++
+                        }
+                        inFg = false
+                    }
+                }
+                if (inFg) {
+                    val runLen = sampledRows - runStartRow
+                    if (runHasSharpEdge && runLen <= maxVertGlyphRunRows) {
+                        sharpNarrowVertRuns++
+                    }
+                }
+                if (sharpNarrowVertRuns >= 4) {
+                    colsWithTextRuns++
+                }
+            }
+            if (colsWithTextRuns >= 2) {
+                return true
+            }
+        }
+
+        return false
     }
 
     private fun cropHasLikelyText(pageBitmap: Bitmap, box: OcrBoundingBox): Boolean {
@@ -653,7 +889,7 @@ class PdfPageRegionAnalyzer(
         }
     }
 
-    private fun estimateOuterMarginBackgroundLuminance(
+    private fun estimateOuterMarginBackgroundRgb(
         bitmap: Bitmap,
         rowBuffer: IntArray,
         sampleStep: Int,
@@ -667,7 +903,9 @@ class PdfPageRegionAnalyzer(
         val h = bitmap.height
         val marginX = max(4, (w * 0.06f).roundToInt())
         val marginY = max(4, (h * 0.06f).roundToInt())
-        val histogram = IntArray(256)
+        val histR = IntArray(256)
+        val histG = IntArray(256)
+        val histB = IntArray(256)
         var total = 0
 
         var y = 0
@@ -681,10 +919,9 @@ class PdfPageRegionAnalyzer(
                     !isInsideAnyMask(x, y, maskCount, maskLeft, maskTop, maskRight, maskBottom)
                 ) {
                     val p = rowBuffer[x]
-                    val lum = ((p shr 16 and 0xFF) * 299 +
-                        (p shr 8 and 0xFF) * 587 +
-                        (p and 0xFF) * 114) / 1000
-                    histogram[lum.coerceIn(0, 255)]++
+                    histR[(p shr 16) and 0xFF]++
+                    histG[(p shr 8) and 0xFF]++
+                    histB[p and 0xFF]++
                     total++
                 }
                 x += sampleStep
@@ -692,12 +929,19 @@ class PdfPageRegionAnalyzer(
             y += sampleStep
         }
 
-        if (total == 0) return 255
-        val medianTarget = total / 2
+        if (total == 0) return Color.WHITE
+        val medR = medianBin(histR, total)
+        val medG = medianBin(histG, total)
+        val medB = medianBin(histB, total)
+        return Color.rgb(medR, medG, medB)
+    }
+
+    private fun medianBin(hist: IntArray, total: Int): Int {
+        val target = total / 2
         var accum = 0
-        for (lum in 0..255) {
-            accum += histogram[lum]
-            if (accum >= medianTarget) return lum
+        for (i in 0..255) {
+            accum += hist[i]
+            if (accum >= target) return i
         }
         return 255
     }
@@ -1168,8 +1412,8 @@ class PdfPageRegionAnalyzer(
         private const val MIN_IMAGE_XOBJECT_DIM_PX = 24
         private const val MIN_OCR_REGION_WIDTH_PX = 32
         private const val MIN_OCR_REGION_HEIGHT_PX = 16
-        private const val EDGE_LUM_DELTA = 26
-        private const val MIN_CONTRAST_SPAN = 32
+        private const val EDGE_CHANNEL_DELTA = 22
+        private const val MIN_CONTRAST_SPAN = 28
         private const val MIN_EDGE_DENSITY_RATIO = 0.008f
 
         private const val TARGET_MAX_SAMPLE_DIM = 420
@@ -1178,7 +1422,7 @@ class PdfPageRegionAnalyzer(
         private const val VISUAL_GRID_MAX_ROWS = 68
         private const val EMBEDDED_TEXT_MASK_PAD_NORM = 0.005f
         private const val VISUAL_REGION_EXPAND_NORM = 0.015f
-        private const val VISUAL_BG_CONTRAST_DELTA = 28
-        private const val VISUAL_EDGE_DELTA = 22
+        private const val VISUAL_BG_CONTRAST_DELTA = 26
+        private const val VISUAL_EDGE_DELTA = 20
     }
 }

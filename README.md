@@ -2,7 +2,7 @@
 
 FolioDesk is an independent, offline-first Android PDF & document workspace built with Kotlin, Jetpack Compose, Material 3, Room, DataStore, PDFBox-Android, Android `PdfRenderer`, and Tesseract4Android.
 
-- **Current Release:** Phase 3.2.1 (`0.3.2.1-dev`, `versionCode = 10`)
+- **Current Release:** Phase 3.2.2 (`0.3.2.2-dev`, `versionCode = 11`)
 - **Application ID:** `com.aistudio.foliodesk.vkmqrx`
 - **Next Planned Major Phase:** Phase 4 — Document Editing & Security (not yet started)
 
@@ -30,9 +30,9 @@ FolioDesk is an independent, offline-first Android PDF & document workspace buil
 - **Mathematically Exact Focal-Point Pinch Zoom Across All 4 Layouts:** Unified pure-Kotlin coordinate engine (`PdfFocalZoomMath`) preserving the exact document/page point under the two-finger pinch midpoint in Single Page, Continuous Vertical, Two-Page Spread (per-page & gutter aware), and Continuous Horizontal layouts, synchronously driving LazyList primary scroll offsets in lockstep with scale and applying boundary clamping only after focal offset resolution.
 - **Owner-Guarded Preview Worker & Guaranteed Visible Page Rendering:** Single per-document coalescing render queue with atomic lock-synchronized worker lifecycle (`isPreviewWorkerRunning` + unique monotonic `activeWorkerGeneration` + `activeWorkerSessionId`), six-state preview cache protection, high-resolution vector tiling (`0.5x` – `8.0x`), isolated view-mode menus, geometry-accurate text selection with 4-edge auto-scroll, and compact in-reader search.
 
-### Document Tools & Full-Page Mixed-Content OCR (Phase 3.2.1)
-- **Full-Page Mixed-Content Region-Aware OCR + Visual-Ink Detection:** Inspects every page for positioned embedded digital text, structural raster images (Image XObjects, nested Form XObjects, inline images), supplementary vector path & visual annotation signals (`Ink`, `Stamp`, `Polygon`, `PolyLine`, non-embedded `FreeText`), and bounded pixel-domain visual-ink regions with embedded-text masking. Processes every valid candidate region sequentially (zero arbitrary region cap), falls back explicitly to full-page OCR when fragmented heuristic regions or high coverage warrant it, and geometrically deduplicates OCR words against existing digital text without duplication.
-- **Pluggable Handwriting Recognition Abstraction:** Replaceable `HandwritingOcrProvider` contract with honest offline capability reporting (`UnavailableHandwritingOcrProvider` default in Phase 3.2.1; Tesseract is never misrepresented as a handwriting recognizer).
+### Document Tools & Full-Page Mixed-Content OCR (Phase 3.2.2)
+- **Colour-Aware Mixed-Content OCR, Automatic Script Detection & Orientation Correction:** Inspects every page for positioned embedded digital text, structural raster images (Image XObjects, nested Form XObjects, inline images), supplementary vector path & visual annotation signals, and colour-aware visual-ink regions (`OcrImagePreprocessor` + `PdfPageRegionAnalyzer`). Recovers coloured printed text (blue hyperlinks, purple headings, cyan links, tinted boxes, and light-on-dark headers) via bounded contrast-driven preprocessing passes, runs multi-region/column/tile script detection with sequential model batching (no 4-script truncation), corrects OSD-detected 90°/180°/270° image orientation with inverse coordinate remapping, preserves non-duplicate overprinted text via text-aware deduplication, orders multi-column text cleanly, and verifies searchable tokens per page.
+- **Pluggable Handwriting Recognition Abstraction:** Replaceable `HandwritingOcrProvider` contract with honest offline capability reporting (`UnavailableHandwritingOcrProvider` default in Phase 3.2.2; Tesseract is never misrepresented as a handwriting recognizer).
 - **Central `ToolRegistry`:** 53 registered tool definitions — **16 `AVAILABLE`** tools and **37 `PLANNED`** tools (Office conversions, PDF/A, Scan to PDF, Edit, Security, AI, and Automation remain strictly `PLANNED`).
 - **Available Capabilities (16):** Inspect & Read PDF, Merge PDF, Split PDF, Remove Pages, Extract Pages, Organize PDF, Rotate PDF, Compress PDF, OCR PDF, JPG to PDF, PNG to PDF, PDF to JPG, PDF to PNG, PDF to TXT, TXT to PDF, and HTML to PDF.
 
@@ -72,7 +72,7 @@ app/src/main/java/com/example/foliodesk/
 gradle :app:testDebugUnitTest
 ```
 
-### Build Development Debug APK (default: `0.3.2.1-dev`, `versionCode = 10`)
+### Build Development Debug APK (default: `0.3.2.2-dev`, `versionCode = 11`)
 ```bash
 gradle assembleDebug
 ```

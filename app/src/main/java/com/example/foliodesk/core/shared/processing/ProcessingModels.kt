@@ -83,6 +83,7 @@ data class ExpectedOutputCheck(
     val expectedPageDimensions: List<PageDimensionsPts>? = null,
     val requireSearchableTextLayer: Boolean = false,
     val expectedSearchableTokens: List<String> = emptyList(),
+    val expectedPerPageSearchableTokens: Map<Int, List<String>> = emptyMap(),
     val expectedFormat: ArtifactFormat? = null,
     val expectedMinWidthPx: Int? = null,
     val expectedMinHeightPx: Int? = null,

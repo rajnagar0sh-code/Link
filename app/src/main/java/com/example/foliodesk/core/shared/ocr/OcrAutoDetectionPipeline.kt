@@ -10,27 +10,53 @@ import kotlin.math.abs
  */
 object OcrAutoDetectionPipeline {
 
-    private const val MIN_OSD_SCRIPT_CONFIDENCE = 0.35f
-    private const val OVERLAP_IOU_THRESHOLD = 0.45f
+    const val MIN_OSD_SCRIPT_CONFIDENCE = 0.35f
+    const val MIN_OSD_ORIENTATION_CONFIDENCE = 1.5f
+    const val MAX_CONCURRENT_MODELS_PER_INIT = 3
 
     /**
-     * Parses Tesseract OSD text output (e.g. from `PSM_OSD_ONLY`) into detected script & orientation.
-     * Example Tesseract OSD format:
-     * ```
-     * Page number: 0
-     * Orientation in degrees: 0
-     * Rotate: 0
-     * Orientation confidence: 12.34
-     * Script: Bengali
-     * Script confidence: 8.91
-     * ```
+     * Structured result parsed from Tesseract OSD (`PSM_OSD_ONLY`) output.
      */
-    fun parseTesseractOsdOutput(
+    data class OcrOsdResult(
+        val orientationDegrees: Int = 0,
+        val rotateDegrees: Int = 0,
+        val orientationConfidence: Float = 0f,
+        val detectedScript: OcrDetectedScript? = null
+    ) {
+        /**
+         * Clockwise rotation (0, 90, 180, 270) recommended strictly when orientation confidence
+         * meets [MIN_OSD_ORIENTATION_CONFIDENCE] so noisy OSD output never rotates upright pages.
+         */
+        val recommendedClockwiseRotation: Int
+            get() {
+                val norm = normalizeRightAngle(rotateDegrees)
+                return if (norm != 0 && orientationConfidence >= MIN_OSD_ORIENTATION_CONFIDENCE) norm else 0
+            }
+    }
+
+    fun normalizeRightAngle(degrees: Int): Int {
+        val mod = ((degrees % 360) + 360) % 360
+        return when {
+            mod in 45..134 -> 90
+            mod in 135..224 -> 180
+            mod in 225..314 -> 270
+            else -> 0
+        }
+    }
+
+    /**
+     * Parses Tesseract OSD text output (e.g. from `PSM_OSD_ONLY`) into orientation, clockwise
+     * correction rotation (`Rotate:`), orientation confidence, and detected writing script.
+     */
+    fun parseTesseractOsdDetailed(
         osdText: String,
         regionLabel: String = "page"
-    ): Pair<Int, OcrDetectedScript?> {
-        if (osdText.isBlank()) return 0 to null
+    ): OcrOsdResult {
+        if (osdText.isBlank()) return OcrOsdResult()
         var orientation = 0
+        var explicitRotate: Int? = null
+        var orientationConf = 0f
+        var sawOrientationConf = false
         var scriptRaw: String? = null
         var scriptConf = 0f
 
@@ -39,6 +65,13 @@ object OcrAutoDetectionPipeline {
             when {
                 trimmed.startsWith("Orientation in degrees:", ignoreCase = true) -> {
                     orientation = trimmed.substringAfter(":").trim().toIntOrNull() ?: 0
+                }
+                trimmed.startsWith("Rotate:", ignoreCase = true) -> {
+                    explicitRotate = trimmed.substringAfter(":").trim().toIntOrNull()
+                }
+                trimmed.startsWith("Orientation confidence:", ignoreCase = true) -> {
+                    orientationConf = trimmed.substringAfter(":").trim().toFloatOrNull() ?: 0f
+                    sawOrientationConf = true
                 }
                 trimmed.startsWith("Script:", ignoreCase = true) -> {
                     scriptRaw = trimmed.substringAfter(":").trim()
@@ -49,20 +82,105 @@ object OcrAutoDetectionPipeline {
             }
         }
 
-        val canonicalScript = scriptRaw?.let { OcrLanguageCatalog.findScript(it)?.scriptName }
-            ?: return orientation to null
-
-        // Tesseract OSD script confidence is unbounded positive (typically 0..20); map gently to [0..1]
-        val normalizedConfidence = (scriptConf / (scriptConf + 2.5f)).coerceIn(0f, 1f)
-        if (normalizedConfidence < MIN_OSD_SCRIPT_CONFIDENCE && scriptConf < 0.8f) {
-            return orientation to null
+        val normOrient = normalizeRightAngle(orientation)
+        val normRotate = normalizeRightAngle(explicitRotate ?: ((360 - normOrient) % 360))
+        val effectiveOrientConf = if (sawOrientationConf) {
+            orientationConf
+        } else if (normRotate != 0 && explicitRotate != null) {
+            // Explicit Rotate provided without a confidence line (e.g. concise OSD fixture)
+            MIN_OSD_ORIENTATION_CONFIDENCE
+        } else {
+            0f
         }
 
-        return orientation to OcrDetectedScript(
-            scriptName = canonicalScript,
-            confidence = normalizedConfidence,
-            regionLabel = regionLabel
+        val canonicalScript = scriptRaw?.let { OcrLanguageCatalog.findScript(it)?.scriptName }
+        val detectedScript = if (canonicalScript != null) {
+            // Tesseract OSD script confidence is unbounded positive (typically 0..20); map gently to [0..1]
+            val normalizedConfidence = (scriptConf / (scriptConf + 2.5f)).coerceIn(0f, 1f)
+            if (normalizedConfidence >= MIN_OSD_SCRIPT_CONFIDENCE || scriptConf >= 0.8f) {
+                OcrDetectedScript(
+                    scriptName = canonicalScript,
+                    confidence = normalizedConfidence,
+                    regionLabel = regionLabel
+                )
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+        return OcrOsdResult(
+            orientationDegrees = normOrient,
+            rotateDegrees = normRotate,
+            orientationConfidence = effectiveOrientConf,
+            detectedScript = detectedScript
         )
+    }
+
+    /**
+     * Backwards-compatible wrapper returning `(orientationDegrees, detectedScript)`.
+     */
+    fun parseTesseractOsdOutput(
+        osdText: String,
+        regionLabel: String = "page"
+    ): Pair<Int, OcrDetectedScript?> {
+        val detailed = parseTesseractOsdDetailed(osdText, regionLabel)
+        return detailed.orientationDegrees to detailed.detectedScript
+    }
+
+    /**
+     * Maps a normalized `[0..1]` bounding box detected on a recognition bitmap that was rotated
+     * clockwise by [appliedClockwiseRotationDegrees] (`0`, `90`, `180`, `270`) back into the
+     * original unrotated image's normalized `[0..1]` coordinate system.
+     */
+    fun remapBoundingBoxFromRotatedImage(
+        box: OcrBoundingBox,
+        appliedClockwiseRotationDegrees: Int
+    ): OcrBoundingBox {
+        val c = box.clamped()
+        return when (normalizeRightAngle(appliedClockwiseRotationDegrees)) {
+            90 -> OcrBoundingBox(
+                left = c.top,
+                top = 1f - c.right,
+                right = c.bottom,
+                bottom = 1f - c.left
+            ).clamped()
+            180 -> OcrBoundingBox(
+                left = 1f - c.right,
+                top = 1f - c.bottom,
+                right = 1f - c.left,
+                bottom = 1f - c.top
+            ).clamped()
+            270 -> OcrBoundingBox(
+                left = 1f - c.bottom,
+                top = c.left,
+                right = 1f - c.top,
+                bottom = c.right
+            ).clamped()
+            else -> c
+        }
+    }
+
+    /**
+     * Remaps a list of recognized words (including nested symbol boxes) from a clockwise-rotated
+     * recognition image back into the original unrotated image's normalized `[0..1]` coordinate space.
+     */
+    fun remapWordsFromRotatedImage(
+        words: List<OcrTextWord>,
+        appliedClockwiseRotationDegrees: Int
+    ): List<OcrTextWord> {
+        val norm = normalizeRightAngle(appliedClockwiseRotationDegrees)
+        if (norm == 0 || words.isEmpty()) return words
+        return words.mapNotNull { w ->
+            val mappedBox = remapBoundingBoxFromRotatedImage(w.boundingBox, norm)
+            if (!mappedBox.isValid) return@mapNotNull null
+            val mappedSymbols = w.symbols.mapNotNull { sym ->
+                val sb = remapBoundingBoxFromRotatedImage(sym.boundingBox, norm)
+                if (sb.isValid) sym.copy(boundingBox = sb) else null
+            }
+            w.copy(boundingBox = mappedBox, symbols = mappedSymbols)
+        }
     }
 
     /**
@@ -147,14 +265,13 @@ object OcrAutoDetectionPipeline {
 
     /**
      * Plans the minimal set of OCR models required for a set of detected scripts.
-     * Preserves mixed scripts on the same page (capped to a safe maximum of 4 concurrent models
-     * per page to prevent Tesseract memory exhaustion) and reuses already-installed models whenever
-     * they cover a detected script.
+     * Preserves ALL detected unique scripts (no silent 4-script truncation!); safe memory limits
+     * during native Tesseract initialization are enforced via [partitionModelsIntoSafeBatches].
      */
     fun planModelsForDetectedScripts(
         detectedScripts: List<OcrDetectedScript>,
         installedModelCodes: Set<String>,
-        maxModelsPerPage: Int = 4
+        maxModelsPerPage: Int = Int.MAX_VALUE
     ): List<OcrModelDefinition> {
         if (detectedScripts.isEmpty()) return emptyList()
 
@@ -170,8 +287,9 @@ object OcrAutoDetectionPipeline {
 
         val planned = mutableListOf<OcrModelDefinition>()
         val installedLower = installedModelCodes.map { it.lowercase() }.toSet()
+        val limit = maxModelsPerPage.coerceAtLeast(1)
 
-        for (detected in bestByScript.values.take(maxModelsPerPage)) {
+        for (detected in bestByScript.values.take(limit)) {
             val suggestedLang = detected.suggestedLanguageCode?.let { OcrLanguageCatalog.findModel(it) }
             val chosen = if (suggestedLang != null && suggestedLang.code.lowercase() in installedLower) {
                 suggestedLang
@@ -189,15 +307,42 @@ object OcrAutoDetectionPipeline {
     }
 
     /**
-     * Merges word lists from one or more recognition passes (e.g., multi-script passes on the same page),
-     * deduplicating spatially overlapping detections by keeping the higher-confidence word (preferring
-     * native non-garbled script tokens), then rebuilding lines and blocks in visual reading order.
+     * Partitions a list of models into memory-safe sequential execution batches so documents with
+     * 5+ detected scripts or 5+ manually selected languages are processed completely without
+     * dropping models and without exhausting Tesseract native memory.
+     */
+    fun partitionModelsIntoSafeBatches(
+        models: List<OcrModelDefinition>,
+        maxConcurrentPerInit: Int = MAX_CONCURRENT_MODELS_PER_INIT
+    ): List<List<OcrModelDefinition>> {
+        val unique = models
+            .filter { it.modelType != OcrModelType.OSD_SUPPORT }
+            .distinctBy { it.code }
+        if (unique.isEmpty()) return emptyList()
+        val batchSize = maxConcurrentPerInit.coerceIn(1, 4)
+        return unique.chunked(batchSize)
+    }
+
+    /**
+     * Merges word lists from one or more recognition passes (e.g., multi-script batches or
+     * colour-preprocessing variants on the same page/region).
+     *
+     * Text-aware deduplication guarantees:
+     * - Matching or similar normalized tokens at overlapping locations collapse to the highest-quality
+     *   detection.
+     * - Distinct tokens with different text are NOT blindly suppressed by coarse box overlap alone.
+     * - When [mergeVariantPasses] is true (merging preprocessing variants of the exact same raster
+     *   bitmap), alternate readings of the exact same tight token box (`iou >= 0.62f`) keep the
+     *   stronger higher-quality token while still preserving distinct nearby/coloured words recovered
+     *   by enhanced passes.
      */
     fun deduplicateAndMergeWords(
         pageIndex: Int,
         passWordLists: List<List<OcrTextWord>>,
         detectedScripts: List<OcrDetectedScript> = emptyList(),
-        appliedModelCodes: List<String> = emptyList()
+        appliedModelCodes: List<String> = emptyList(),
+        mergeVariantPasses: Boolean = false,
+        variantsAttempted: Int = 1
     ): OcrPageResult {
         val candidates = passWordLists
             .flatten()
@@ -211,7 +356,7 @@ object OcrAutoDetectionPipeline {
         val accepted = mutableListOf<OcrTextWord>()
         for (candidate in candidates) {
             val overlapsExisting = accepted.any { kept ->
-                isSpatialDuplicate(kept, candidate)
+                isSpatialDuplicate(kept, candidate, mergeVariantPasses = mergeVariantPasses)
             }
             if (!overlapsExisting) {
                 accepted.add(candidate)
@@ -222,24 +367,55 @@ object OcrAutoDetectionPipeline {
             pageIndex = pageIndex,
             words = accepted,
             detectedScripts = detectedScripts,
-            appliedModelCodes = appliedModelCodes
+            appliedModelCodes = appliedModelCodes,
+            variantsAttempted = variantsAttempted
         )
     }
 
-    private fun isSpatialDuplicate(a: OcrTextWord, b: OcrTextWord): Boolean {
-        val iou = a.boundingBox.intersectionOverUnion(b.boundingBox)
-        if (iou >= OVERLAP_IOU_THRESHOLD) return true
-        // Also catch identical text with nearly identical centers
-        if (a.text.equals(b.text, ignoreCase = true) && iou >= 0.25f) return true
+    private fun isSpatialDuplicate(
+        kept: OcrTextWord,
+        candidate: OcrTextWord,
+        mergeVariantPasses: Boolean
+    ): Boolean {
+        val iou = kept.boundingBox.intersectionOverUnion(candidate.boundingBox)
+        val inter = OcrMixedContentMerger.intersectionArea(kept.boundingBox, candidate.boundingBox)
+        if (inter <= 0f) return false
+
+        val candArea = OcrMixedContentMerger.boxArea(candidate.boundingBox).coerceAtLeast(1e-6f)
+        val keptArea = OcrMixedContentMerger.boxArea(kept.boundingBox).coerceAtLeast(1e-6f)
+        val candContained = inter / candArea
+        val keptContained = inter / keptArea
+        val similarText = OcrMixedContentMerger.tokensLookSimilar(kept.text, candidate.text)
+
+        // 1. Same or similar normalized text occupying the same or contained region
+        if (similarText && (iou >= 0.22f || candContained >= 0.60f || keptContained >= 0.72f)) {
+            return true
+        }
+
+        // 2. Different text: NEVER discard purely on coarse overlap!
+        //    Only suppress an alternate reading of the EXACT same tight glyph box:
+        //    - During preprocessing-variant merge: tight same-word box (iou >= 0.62f) keeps the higher-quality variant.
+        //    - Outside variant merge: only if nearly identical box (iou >= 0.78f) AND kept is clearly stronger
+        //      (e.g., high-confidence real word vs garbled cross-script noise at the exact same coordinates).
+        if (mergeVariantPasses && iou >= 0.62f) {
+            return true
+        }
+        if (iou >= 0.78f && (wordQualityScore(kept) - wordQualityScore(candidate)) >= 18f) {
+            return true
+        }
         return false
     }
 
-    private fun wordQualityScore(word: OcrTextWord): Float {
+    internal fun wordQualityScore(word: OcrTextWord): Float {
         val baseConf = (word.confidence ?: 50f).coerceIn(0f, 100f)
-        val letterOrDigitRatio = if (word.text.isNotEmpty()) {
-            word.text.count { it.isLetterOrDigit() }.toFloat() / word.text.length.toFloat()
+        val len = word.text.length
+        val letterOrDigitRatio = if (len > 0) {
+            word.text.count { Character.isLetterOrDigit(it) }.toFloat() / len.toFloat()
         } else 0f
-        return baseConf + letterOrDigitRatio * 10f
+        val hasValidScriptChar = word.text.any { ch -> classifyCodePointScript(ch.code) != null }
+        val scriptBonus = if (hasValidScriptChar) 6f else 0f
+        val lengthBonus = (len.coerceAtMost(8)) * 0.6f
+        return baseConf + letterOrDigitRatio * 12f + scriptBonus + lengthBonus
     }
 
     fun buildStructuredResult(
@@ -247,7 +423,8 @@ object OcrAutoDetectionPipeline {
         words: List<OcrTextWord>,
         fallbackFullText: String = "",
         detectedScripts: List<OcrDetectedScript> = emptyList(),
-        appliedModelCodes: List<String> = emptyList()
+        appliedModelCodes: List<String> = emptyList(),
+        variantsAttempted: Int = 1
     ): OcrPageResult {
         val validWords = words.filter { it.text.isNotBlank() && it.boundingBox.isValid }
         if (validWords.isEmpty()) {
@@ -260,60 +437,43 @@ object OcrAutoDetectionPipeline {
                 averageConfidence = null,
                 source = OcrTextSource.OCR,
                 detectedScripts = detectedScripts,
-                appliedModelCodes = appliedModelCodes
+                appliedModelCodes = appliedModelCodes,
+                variantsAttempted = variantsAttempted
             )
         }
 
-        val sortedByY = validWords.sortedWith(
-            compareBy<OcrTextWord> { it.boundingBox.top }.thenBy { it.boundingBox.left }
-        )
-        val lineBuckets = mutableListOf<MutableList<OcrTextWord>>()
-        for (word in sortedByY) {
-            val targetLine = lineBuckets.firstOrNull { bucket ->
-                val ref = bucket.first().boundingBox
-                val avgH = ((ref.height + word.boundingBox.height) / 2f).coerceAtLeast(0.008f)
-                abs(ref.centerY - word.boundingBox.centerY) <= avgH * 0.65f
-            }
-            if (targetLine != null) {
-                targetLine.add(word)
-            } else {
-                lineBuckets.add(mutableListOf(word))
-            }
-        }
-
-        lineBuckets.sortBy { bucket -> bucket.minOf { it.boundingBox.top } }
-
+        val blockGroups = OcrMixedContentMerger.buildReadingOrderBlocks(validWords)
         val orderedWords = mutableListOf<OcrTextWord>()
         val lines = mutableListOf<OcrTextLine>()
+        val blocks = mutableListOf<OcrTextBlock>()
         val fullTextBuilder = StringBuilder()
 
-        lineBuckets.forEachIndexed { lineIdx, bucket ->
-            val sortedLine = bucket.sortedBy { it.boundingBox.left }
-                .map { it.copy(lineIndex = lineIdx) }
-            orderedWords.addAll(sortedLine)
-            val lineText = sortedLine.joinToString(" ") { it.text }
-            if (lineIdx > 0) fullTextBuilder.append('\n')
-            fullTextBuilder.append(lineText)
-            val lineBox = OcrBoundingBox.merge(sortedLine.map { it.boundingBox })
-                ?: sortedLine.first().boundingBox
-            lines.add(
-                OcrTextLine(
-                    lineIndex = lineIdx,
-                    text = lineText,
-                    boundingBox = lineBox,
-                    words = sortedLine
+        var globalLineIdx = 0
+        blockGroups.forEachIndexed { blockIdx, blockWords ->
+            val blockLinesRaw = OcrMixedContentMerger.buildSingleColumnLinesFromWords(blockWords)
+            val reindexedLines = blockLinesRaw.map { line ->
+                val idx = globalLineIdx++
+                val reindexedWords = line.words.map { it.copy(lineIndex = idx) }
+                orderedWords.addAll(reindexedWords)
+                if (idx > 0) fullTextBuilder.append('\n')
+                fullTextBuilder.append(line.text)
+                line.copy(lineIndex = idx, words = reindexedWords)
+            }
+            lines.addAll(reindexedLines)
+            val blockBox = OcrBoundingBox.merge(reindexedLines.map { it.boundingBox })
+            if (blockBox != null) {
+                blocks.add(
+                    OcrTextBlock(
+                        blockIndex = blockIdx,
+                        boundingBox = blockBox,
+                        lines = reindexedLines
+                    )
                 )
-            )
+            }
         }
 
         val confidences = orderedWords.mapNotNull { it.confidence }
         val avgConfidence = if (confidences.isNotEmpty()) confidences.average().toFloat() else null
-        val blockBox = OcrBoundingBox.merge(lines.map { it.boundingBox })
-        val blocks = if (blockBox != null) {
-            listOf(OcrTextBlock(blockIndex = 0, boundingBox = blockBox, lines = lines))
-        } else {
-            emptyList()
-        }
 
         return OcrPageResult(
             pageIndex = pageIndex,
@@ -324,7 +484,8 @@ object OcrAutoDetectionPipeline {
             averageConfidence = avgConfidence,
             source = OcrTextSource.OCR,
             detectedScripts = detectedScripts,
-            appliedModelCodes = appliedModelCodes
+            appliedModelCodes = appliedModelCodes,
+            variantsAttempted = variantsAttempted
         )
     }
 
