@@ -6,15 +6,15 @@
   },
   "applicationId": "com.aistudio.foliodesk.vkmqrx",
   "variantName": "debug",
-  "releasePhase": "Phase 3.1",
+  "releasePhase": "Phase 3.2.1",
   "elements": [
     {
       "type": "SINGLE",
       "filters": [],
       "attributes": [],
-      "versionCode": 8,
-      "versionName": "0.3.1-dev",
-      "outputFile": "foliodesk-0.3.1-dev-debug.apk"
+      "versionCode": 10,
+      "versionName": "0.3.2.1-dev",
+      "outputFile": "foliodesk-0.3.2.1-dev-vc10-debug.apk"
     }
   ],
   "elementType": "File",
