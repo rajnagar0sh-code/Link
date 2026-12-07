@@ -47,8 +47,10 @@ jobs:
           fi
           if [ -n "$SDKMANAGER" ] && [ -x "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses >/dev/null || true
-            "$SDKMANAGER" "platforms;android-36.1" "platforms;android-36" "build-tools;36.0.0" || \
-            "$SDKMANAGER" "platforms;android-36" "build-tools;36.0.0"
+            "$SDKMANAGER" "platforms;android-36.1" || true
+            "$SDKMANAGER" "platforms;android-36" || true
+            "$SDKMANAGER" "build-tools;36.1.0" || true
+            "$SDKMANAGER" "build-tools;36.0.0" || true
             yes | "$SDKMANAGER" --licenses >/dev/null || true
           fi
 
@@ -69,14 +71,13 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-      - name: Set up Gradle
+      - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
-
-      - name: Make gradlew executable
-        run: chmod +x ./gradlew
+        with:
+          gradle-version: "9.3.1"
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon
+        run: gradle :app:assembleDebug --no-daemon --no-configuration-cache
 
       - name: Prepare latest APK and source ZIP artifacts
         id: package
@@ -149,11 +150,12 @@ jobs:
                 done <<< "$OLD_ASSETS"
               fi
             fi
-            git tag -f "$TAG" "$GITHUB_SHA"
-            git push -f origin "refs/tags/$TAG"
+            git tag -f "$TAG" "$GITHUB_SHA" || true
+            git push -f origin "refs/tags/$TAG" || true
             gh release edit "$TAG" \
               --title "$TITLE" \
-              --notes "$NOTES"
+              --notes "$NOTES" \
+              --latest
             gh release upload "$TAG" release_assets/* --clobber
           else
             gh release create "$TAG" release_assets/* \
