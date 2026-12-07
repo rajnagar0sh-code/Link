@@ -86,6 +86,7 @@ object PdfViewportCalculator {
     const val MIN_ZOOM: Float = 0.5f
     const val MAX_ZOOM: Float = 8.0f
     const val DEFAULT_ZOOM: Float = 1.0f
+    const val DOUBLE_TAP_ZOOM: Float = 2.0f
     const val ZOOM_STEP: Float = 0.25f
 
     const val TILE_TRIGGER_ZOOM: Float = 1.20f

@@ -244,18 +244,25 @@ interface OcrProcessingEngine {
 
 enum class OcrPageDisposition {
     PRESERVE_EMBEDDED_TEXT,
-    RUN_OCR
+    RUN_OCR,
+    MIXED_CONTENT_REGION_OCR
 }
 
 data class OcrDocumentInspection(
     val totalPages: Int,
     val embeddedTextPageIndices: Set<Int>,
     val scannedPageIndices: Set<Int>,
-    val embeddedDetectedScripts: List<OcrDetectedScript> = emptyList()
+    val embeddedDetectedScripts: List<OcrDetectedScript> = emptyList(),
+    val mixedContentPageIndices: Set<Int> = emptySet(),
+    val detectedImageRegionCount: Int = 0
 ) {
-    val isFullyDigital: Boolean get() = totalPages > 0 && scannedPageIndices.isEmpty()
-    val isFullyScanned: Boolean get() = totalPages > 0 && embeddedTextPageIndices.isEmpty()
-    val isMixedContent: Boolean get() = embeddedTextPageIndices.isNotEmpty() && scannedPageIndices.isNotEmpty()
+    val isFullyDigital: Boolean
+        get() = totalPages > 0 && scannedPageIndices.isEmpty() && mixedContentPageIndices.isEmpty()
+    val isFullyScanned: Boolean
+        get() = totalPages > 0 && embeddedTextPageIndices.isEmpty() && mixedContentPageIndices.isEmpty()
+    val isMixedContent: Boolean
+        get() = mixedContentPageIndices.isNotEmpty() ||
+            (embeddedTextPageIndices.isNotEmpty() && scannedPageIndices.isNotEmpty())
 }
 
 data class OcrJobSummary(
@@ -269,5 +276,10 @@ data class OcrJobSummary(
     val embeddedTextPreservedPages: Int,
     val blankOrEmptyPages: Int,
     val recognizedWordCount: Int,
-    val averageConfidence: Float?
+    val averageConfidence: Float?,
+    val mixedContentPagesProcessed: Int = 0,
+    val regionsOcrProcessed: Int = 0,
+    val duplicateEmbeddedWordsSkipped: Int = 0,
+    val handwritingSupported: Boolean = false,
+    val handwritingStatusNote: String? = null
 )

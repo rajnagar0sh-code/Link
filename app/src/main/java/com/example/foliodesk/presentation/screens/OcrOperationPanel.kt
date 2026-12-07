@@ -65,6 +65,8 @@ import com.example.foliodesk.core.shared.ocr.OcrModelDefinition
 import com.example.foliodesk.core.shared.ocr.OcrModelInfo
 import com.example.foliodesk.core.shared.ocr.OcrModelInstallState
 import com.example.foliodesk.core.shared.ocr.OcrModelType
+import com.example.foliodesk.core.shared.ocr.OcrProviderDescriptor
+import com.example.foliodesk.core.shared.ocr.UnavailableHandwritingOcrProvider
 import com.example.foliodesk.core.shared.processing.ProcessingError
 import com.example.foliodesk.presentation.components.StatusPill
 import com.example.foliodesk.presentation.components.formatByteSize
@@ -96,7 +98,8 @@ fun OcrPdfConfigPanel(
     onDeleteModel: (OcrModelDefinition) -> Unit,
     onToggleForceReOcr: (Boolean) -> Unit,
     onApproveConsentAndResume: () -> Unit,
-    onDismissConsent: () -> Unit
+    onDismissConsent: () -> Unit,
+    handwritingDescriptor: OcrProviderDescriptor = UnavailableHandwritingOcrProvider().descriptor
 ) {
     var showLanguagePicker by remember { mutableStateOf(false) }
     var showManageLanguages by remember { mutableStateOf(false) }
@@ -133,7 +136,19 @@ fun OcrPdfConfigPanel(
                         inspection.isFullyScanned ->
                             "${inspection.totalPages} scanned page(s) ready for text recognition."
                         inspection.isFullyDigital ->
-                            "All ${inspection.totalPages} page(s) already contain searchable text."
+                            "All ${inspection.totalPages} page(s) contain digital text with no embedded image regions."
+                        inspection.mixedContentPageIndices.isNotEmpty() -> {
+                            val parts = buildList {
+                                if (inspection.scannedPageIndices.isNotEmpty()) {
+                                    add("${inspection.scannedPageIndices.size} scanned")
+                                }
+                                add("${inspection.mixedContentPageIndices.size} mixed-content (text + images)")
+                                if (inspection.embeddedTextPageIndices.isNotEmpty()) {
+                                    add("${inspection.embeddedTextPageIndices.size} pure digital")
+                                }
+                            }
+                            "Full-page OCR will scan image regions: ${parts.joinToString(" · ")}."
+                        }
                         else ->
                             "${inspection.scannedPageIndices.size} scanned page(s) need OCR · ${inspection.embeddedTextPageIndices.size} already searchable."
                     }
@@ -343,6 +358,53 @@ fun OcrPdfConfigPanel(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onErrorContainer,
                     modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+
+        // 3b. Honest Offline Handwriting Recognition Capability Disclosure
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            border = BorderStroke(1.dp, FolioTheme.extended.subtleBorder),
+            shape = MaterialTheme.shapes.medium,
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("ocr_handwriting_status_card")
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Handwriting Recognition",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    StatusPill(
+                        text = if (handwritingDescriptor.isAvailableOffline) "Ready" else "Not Yet Supported",
+                        containerColor = if (handwritingDescriptor.isAvailableOffline) {
+                            FolioTheme.extended.successContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest
+                        },
+                        contentColor = if (handwritingDescriptor.isAvailableOffline) {
+                            FolioTheme.extended.success
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+                Text(
+                    text = handwritingDescriptor.statusSummary,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.testTag("ocr_handwriting_status_text")
                 )
             }
         }
@@ -1133,14 +1195,28 @@ fun OcrSummaryResultCard(
                         " · Confidence ${String.format(Locale.US, "%.0f%%", it)}"
                     }.orEmpty()
                     Text(
-                        text = "OCR pages: ${summary.ocrProcessedPages} · Preserved digital pages: ${summary.embeddedTextPreservedPages} · Blank pages: ${summary.blankOrEmptyPages}$confText",
+                        text = "OCR pages: ${summary.ocrProcessedPages} · Mixed pages: ${summary.mixedContentPagesProcessed} · Preserved digital: ${summary.embeddedTextPreservedPages} · Blank: ${summary.blankOrEmptyPages}$confText",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (summary.regionsOcrProcessed > 0 || summary.duplicateEmbeddedWordsSkipped > 0) {
+                        Text(
+                            text = "Regions scanned: ${summary.regionsOcrProcessed} · Duplicate digital words skipped: ${summary.duplicateEmbeddedWordsSkipped}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     if (summary.detectedScripts.isNotEmpty()) {
                         val scripts = summary.detectedScripts.joinToString(", ") { it.scriptName }
                         Text(
                             text = "Detected scripts: $scripts",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (!summary.handwritingStatusNote.isNullOrBlank()) {
+                        Text(
+                            text = "Handwriting: ${summary.handwritingStatusNote}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

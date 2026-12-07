@@ -2,7 +2,7 @@
 
 FolioDesk is an independent, offline-first Android PDF & document workspace built with Kotlin, Jetpack Compose, Material 3, Room, DataStore, PDFBox-Android, Android `PdfRenderer`, and Tesseract4Android.
 
-- **Current Release:** Phase 3.1 (`0.3.1-dev`, `versionCode = 8`)
+- **Current Release:** Phase 3.2.1 (`0.3.2.1-dev`, `versionCode = 10`)
 - **Application ID:** `com.aistudio.foliodesk.vkmqrx`
 - **Next Planned Major Phase:** Phase 4 — Document Editing & Security (not yet started)
 
@@ -16,7 +16,7 @@ FolioDesk is an independent, offline-first Android PDF & document workspace buil
   2. **PNG to PDF** — Lossless & alpha-aware PNG/mixed-image conversion sharing the unified Image-to-PDF engine.
   3. **PDF to JPG** — Direct source PDF rendering (native `PdfRenderer` + PDFBox fallback) with 96/150/200/300/custom DPI, safe memory clamping, white background compositing, quality presets, page selection modes, zero-padded output names, and optional verified ZIP export.
   4. **PDF to PNG** — Lossless direct-source PDF-to-PNG rasterization with identical DPI, page selection, preview, and verified ZIP export.
-  5. **PDF to TXT** — Extracts Unicode text from digital & searchable OCR PDFs without duplication, with automatic scanned-page OCR fallback wired to the existing multilingual Tesseract4Android pipeline and explicit missing-model consent.
+  5. **PDF to TXT** — Extracts Unicode text from digital, searchable OCR, and mixed-content PDFs (reusing `PdfPageRegionAnalyzer` + `OcrMixedContentMerger` to merge embedded text with image/visual-ink OCR without duplication, while ignoring decorative-only images) with automatic scanned-page OCR fallback and explicit missing-model consent.
   6. **TXT to PDF** — Accepts local `.txt` files or pasted text, decodes UTF-8 (with BOM/ISO-8859-1 fallback warning), verifies complete Unicode character coverage before generation (never silently drops unsupported characters or swallows text-writing errors), shapes complex scripts (Bengali, Devanagari, combining marks) via Android HarfBuzz/Minikin paired with an exact invisible Unicode text layer, and verifies full normalized Unicode content preservation on the saved PDF.
   7. **HTML to PDF** — Offline security-sanitized HTML-to-PDF conversion stripping scripts, iframes, event handlers, remote URLs, and path-traversal links while applying the same Unicode coverage validation, complex-script shaping, and full normalized content verification across headings, CSS styling, lists, tables, base64 & safe local images, and CSS page breaks.
 
@@ -26,10 +26,13 @@ FolioDesk is an independent, offline-first Android PDF & document workspace buil
 - **Unsupported Scripts:** Reported upfront with an actionable error identifying the unsupported script(s) and code points instead of silently dropping text or emitting replacement glyphs.
 - **Third-Party Font Licences & Attribution:** See [`THIRD_PARTY_LICENSES/FONTS_ATTRIBUTION.md`](THIRD_PARTY_LICENSES/FONTS_ATTRIBUTION.md) and [`THIRD_PARTY_LICENSES/SIL-OFL-1.1.txt`](THIRD_PARTY_LICENSES/SIL-OFL-1.1.txt).
 
-### PDF Reader & Viewer (Phase 2.8.1 Preserved)
+### PDF Reader & Viewer (Phase 3.2 Focal-Anchored Zoom + Phase 2.8.1 Preserved)
+- **Mathematically Exact Focal-Point Pinch Zoom Across All 4 Layouts:** Unified pure-Kotlin coordinate engine (`PdfFocalZoomMath`) preserving the exact document/page point under the two-finger pinch midpoint in Single Page, Continuous Vertical, Two-Page Spread (per-page & gutter aware), and Continuous Horizontal layouts, synchronously driving LazyList primary scroll offsets in lockstep with scale and applying boundary clamping only after focal offset resolution.
 - **Owner-Guarded Preview Worker & Guaranteed Visible Page Rendering:** Single per-document coalescing render queue with atomic lock-synchronized worker lifecycle (`isPreviewWorkerRunning` + unique monotonic `activeWorkerGeneration` + `activeWorkerSessionId`), six-state preview cache protection, high-resolution vector tiling (`0.5x` – `8.0x`), isolated view-mode menus, geometry-accurate text selection with 4-edge auto-scroll, and compact in-reader search.
 
-### Document Tools & Multilingual OCR
+### Document Tools & Full-Page Mixed-Content OCR (Phase 3.2.1)
+- **Full-Page Mixed-Content Region-Aware OCR + Visual-Ink Detection:** Inspects every page for positioned embedded digital text, structural raster images (Image XObjects, nested Form XObjects, inline images), supplementary vector path & visual annotation signals (`Ink`, `Stamp`, `Polygon`, `PolyLine`, non-embedded `FreeText`), and bounded pixel-domain visual-ink regions with embedded-text masking. Processes every valid candidate region sequentially (zero arbitrary region cap), falls back explicitly to full-page OCR when fragmented heuristic regions or high coverage warrant it, and geometrically deduplicates OCR words against existing digital text without duplication.
+- **Pluggable Handwriting Recognition Abstraction:** Replaceable `HandwritingOcrProvider` contract with honest offline capability reporting (`UnavailableHandwritingOcrProvider` default in Phase 3.2.1; Tesseract is never misrepresented as a handwriting recognizer).
 - **Central `ToolRegistry`:** 53 registered tool definitions — **16 `AVAILABLE`** tools and **37 `PLANNED`** tools (Office conversions, PDF/A, Scan to PDF, Edit, Security, AI, and Automation remain strictly `PLANNED`).
 - **Available Capabilities (16):** Inspect & Read PDF, Merge PDF, Split PDF, Remove Pages, Extract Pages, Organize PDF, Rotate PDF, Compress PDF, OCR PDF, JPG to PDF, PNG to PDF, PDF to JPG, PDF to PNG, PDF to TXT, TXT to PDF, and HTML to PDF.
 
@@ -69,7 +72,7 @@ app/src/main/java/com/example/foliodesk/
 gradle :app:testDebugUnitTest
 ```
 
-### Build Development Debug APK (default: `0.3.1-dev`, `versionCode = 8`)
+### Build Development Debug APK (default: `0.3.2.1-dev`, `versionCode = 10`)
 ```bash
 gradle assembleDebug
 ```

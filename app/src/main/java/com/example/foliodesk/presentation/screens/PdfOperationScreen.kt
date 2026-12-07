@@ -421,7 +421,8 @@ fun PdfOperationScreen(
                                 onDeleteModel = viewModel::deleteOcrModel,
                                 onToggleForceReOcr = viewModel::setForceReOcrEmbeddedPages,
                                 onApproveConsentAndResume = viewModel::approveAndDownloadMissingModelsThenResume,
-                                onDismissConsent = viewModel::dismissOcrModelConsent
+                                onDismissConsent = viewModel::dismissOcrModelConsent,
+                                handwritingDescriptor = uiState.handwritingDescriptor
                             )
 
                             PdfOperationType.JPG_TO_PDF, PdfOperationType.PNG_TO_PDF -> ImageToPdfControlPanel(

@@ -19,6 +19,8 @@ import com.example.foliodesk.core.shared.ocr.OcrLanguageMode
 import com.example.foliodesk.core.shared.ocr.OcrModelDefinition
 import com.example.foliodesk.core.shared.ocr.OcrModelDownloadResult
 import com.example.foliodesk.core.shared.ocr.OcrModelInfo
+import com.example.foliodesk.core.shared.ocr.OcrProviderDescriptor
+import com.example.foliodesk.core.shared.ocr.UnavailableHandwritingOcrProvider
 import com.example.foliodesk.core.shared.processing.ArtifactFormat
 import com.example.foliodesk.core.shared.processing.CompressionLevel
 import com.example.foliodesk.core.shared.processing.ConversionLayoutMath
@@ -141,6 +143,7 @@ data class PdfOperationUiState(
     val pendingOcrModelConsent: ProcessingError.MissingOcrModels? = null,
     val isDownloadingConsentModels: Boolean = false,
     val ocrActionMessage: String? = null,
+    val handwritingDescriptor: OcrProviderDescriptor = UnavailableHandwritingOcrProvider().descriptor,
     // Conversion state (Phase 3)
     val conversion: ConversionUiState = ConversionUiState(),
     // Execution & Export feedback
@@ -349,7 +352,8 @@ class PdfOperationViewModel(
     private val _uiState = MutableStateFlow(
         PdfOperationUiState(
             tool = tool,
-            operationType = operationType
+            operationType = operationType,
+            handwritingDescriptor = container.handwritingOcrProvider.descriptor
         )
     )
     val uiState: StateFlow<PdfOperationUiState> = _uiState.asStateFlow()

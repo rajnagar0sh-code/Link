@@ -229,8 +229,8 @@ class Phase23NativeSelectionAndMultilingualOcrRobolectricTest {
 
     @Test
     fun `ocr language catalog includes 100+ verified tessdata_fast 4_1_0 models, scripts, search ranking, and excludes osd from user pickers`() {
-        assertEquals("Phase 3.1", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.1-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("Phase 3.2.1", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.3.2.1-dev", BrandIdentity.VERSION_LABEL)
 
         val languages = OcrLanguageCatalog.allLanguages
         val scripts = OcrLanguageCatalog.allScripts

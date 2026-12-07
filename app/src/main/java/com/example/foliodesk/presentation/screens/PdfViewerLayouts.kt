@@ -74,6 +74,7 @@ import com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode
 import com.example.foliodesk.core.shared.domain.viewer.PdfAutoScrollConfig
 import com.example.foliodesk.core.shared.domain.viewer.PdfPageGeometry
 import com.example.foliodesk.core.shared.domain.viewer.PdfPageLayoutMath
+import com.example.foliodesk.core.shared.domain.viewer.PdfPrimaryScrollPosition
 import com.example.foliodesk.core.shared.domain.viewer.PdfSelectionAutoScrollMath
 import com.example.foliodesk.core.shared.domain.viewer.PdfTextSelectionState
 import com.example.foliodesk.core.shared.domain.viewer.PdfViewportCalculator
@@ -110,6 +111,16 @@ private class ViewportAutoScrollExecutorHolder {
 }
 
 /**
+ * Exposes the exact live LazyList primary-axis scroll state (`firstVisibleItemIndex`,
+ * `firstVisibleItemScrollOffset`) to the authoritative gesture coordinator the instant a pinch
+ * or double-tap begins.
+ */
+private class ViewportPrimaryScrollHolder {
+    @Volatile
+    var readPosition: () -> PdfPrimaryScrollPosition = { PdfPrimaryScrollPosition() }
+}
+
+/**
  * Authoritative PDF viewer viewport stage supporting all 4 page layouts:
  * - [PdfPageLayoutMode.CONTINUOUS_VERTICAL] (default, Google Drive style)
  * - [PdfPageLayoutMode.SINGLE_PAGE]
@@ -129,6 +140,8 @@ private class ViewportAutoScrollExecutorHolder {
 fun PdfPageCanvasStage(
     state: PdfViewerUiState.Ready,
     onViewportSizeChanged: (Float, Float) -> Unit,
+    onViewportMetricsChanged: ((Float, Float, Float) -> Unit)? = null,
+    onPrimaryScrollPositionChanged: (Int, Int) -> Unit = { _, _ -> },
     onBeginPinch: (Long, Float, Float, Long, Float, Float) -> Unit,
     onUpdatePinch: (Long, Float, Float, Long, Float, Float) -> Unit,
     onEndPinch: () -> Unit,
@@ -209,8 +222,10 @@ fun PdfPageCanvasStage(
     var viewportRootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
     var activeSelectionDrag by remember(state.uriReference) { mutableStateOf<ActiveSelectionHandleDrag?>(null) }
     val autoScrollExecutorHolder = remember(state.uriReference) { ViewportAutoScrollExecutorHolder() }
+    val primaryScrollHolder = remember(state.uriReference) { ViewportPrimaryScrollHolder() }
 
     val currentState by rememberUpdatedState(state)
+    val currentOnPrimaryScrollChanged by rememberUpdatedState(onPrimaryScrollPositionChanged)
     val currentOnBeginPinch by rememberUpdatedState(onBeginPinch)
     val currentOnUpdatePinch by rememberUpdatedState(onUpdatePinch)
     val currentOnEndPinch by rememberUpdatedState(onEndPinch)
@@ -297,7 +312,11 @@ fun PdfPageCanvasStage(
                 }
                 .onSizeChanged { size ->
                     if (size.width > 0 && size.height > 0) {
-                        onViewportSizeChanged(size.width.toFloat(), size.height.toFloat())
+                        if (onViewportMetricsChanged != null) {
+                            onViewportMetricsChanged(size.width.toFloat(), size.height.toFloat(), density.density)
+                        } else {
+                            onViewportSizeChanged(size.width.toFloat(), size.height.toFloat())
+                        }
                     }
                 }
                 // SINGLE AUTHORITATIVE GESTURE COORDINATOR in stable viewport-local coordinates
@@ -381,6 +400,11 @@ fun PdfPageCanvasStage(
                                         pinchActive = true
                                         pinchIdA = p0.id
                                         pinchIdB = p1.id
+                                        val liveScroll = primaryScrollHolder.readPosition()
+                                        currentOnPrimaryScrollChanged(
+                                            liveScroll.firstVisibleItemIndex,
+                                            liveScroll.firstVisibleItemScrollOffsetPx
+                                        )
                                         currentOnBeginPinch(
                                             p0.id.value, p0.position.x, p0.position.y,
                                             p1.id.value, p1.position.x, p1.position.y
@@ -423,6 +447,11 @@ fun PdfPageCanvasStage(
                                                 hypot(downPos.x - lastTapPos.x, downPos.y - lastTapPos.y) <= doubleTapSlopPx
                                             if (isDoubleTap) {
                                                 lastTapTimeMs = 0L
+                                                val liveScroll = primaryScrollHolder.readPosition()
+                                                currentOnPrimaryScrollChanged(
+                                                    liveScroll.firstVisibleItemIndex,
+                                                    liveScroll.firstVisibleItemScrollOffsetPx
+                                                )
                                                 currentOnDoubleTap(downPos.x, downPos.y)
                                             } else {
                                                 lastTapTimeMs = nowMs
@@ -631,6 +660,8 @@ fun PdfPageCanvasStage(
                         availableWidthPx = availableWidthPx,
                         onSingleFingerPan = onSingleFingerPan,
                         autoScrollExecutorHolder = autoScrollExecutorHolder,
+                        primaryScrollHolder = primaryScrollHolder,
+                        onPrimaryScrollPositionChanged = onPrimaryScrollPositionChanged,
                         onVisiblePagesChanged = onVisiblePagesChanged,
                         onPagePositioned = registerPageRect,
                         onPageDisposed = unregisterPageRect,
@@ -644,6 +675,8 @@ fun PdfPageCanvasStage(
                         availableWidthPx = availableWidthPx,
                         onSingleFingerPan = onSingleFingerPan,
                         autoScrollExecutorHolder = autoScrollExecutorHolder,
+                        primaryScrollHolder = primaryScrollHolder,
+                        onPrimaryScrollPositionChanged = onPrimaryScrollPositionChanged,
                         onVisiblePagesChanged = onVisiblePagesChanged,
                         onPagePositioned = registerPageRect,
                         onPageDisposed = unregisterPageRect,
@@ -658,6 +691,8 @@ fun PdfPageCanvasStage(
                         availableHeightPx = availableHeightPx,
                         onSingleFingerPan = onSingleFingerPan,
                         autoScrollExecutorHolder = autoScrollExecutorHolder,
+                        primaryScrollHolder = primaryScrollHolder,
+                        onPrimaryScrollPositionChanged = onPrimaryScrollPositionChanged,
                         onVisiblePagesChanged = onVisiblePagesChanged,
                         onPagePositioned = registerPageRect,
                         onPageDisposed = unregisterPageRect,
@@ -912,6 +947,8 @@ private fun ContinuousVerticalPdfStage(
     availableWidthPx: Float,
     onSingleFingerPan: (Float, Float) -> Pair<Float, Float>,
     autoScrollExecutorHolder: ViewportAutoScrollExecutorHolder,
+    primaryScrollHolder: ViewportPrimaryScrollHolder,
+    onPrimaryScrollPositionChanged: (Int, Int) -> Unit,
     onVisiblePagesChanged: (Set<Int>, Int?) -> Unit,
     onPagePositioned: (Int, LayoutCoordinates) -> Unit,
     onPageDisposed: (Int) -> Unit,
@@ -921,8 +958,16 @@ private fun ContinuousVerticalPdfStage(
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = state.currentPageIndex)
     val currentOnVisibleChanged by rememberUpdatedState(onVisiblePagesChanged)
     val currentOnSingleFingerPan by rememberUpdatedState(onSingleFingerPan)
+    val currentOnPrimaryScrollChanged by rememberUpdatedState(onPrimaryScrollPositionChanged)
+    val currentIsPinchActive by rememberUpdatedState(state.isPinchActive)
 
-    DisposableEffect(autoScrollExecutorHolder, listState) {
+    DisposableEffect(autoScrollExecutorHolder, primaryScrollHolder, listState) {
+        primaryScrollHolder.readPosition = {
+            PdfPrimaryScrollPosition(
+                firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                firstVisibleItemScrollOffsetPx = listState.firstVisibleItemScrollOffset
+            )
+        }
         autoScrollExecutorHolder.execute = { scrollDxPx, scrollDyPx ->
             val consumedY = if (abs(scrollDyPx) > 0.05f) listState.scrollBy(scrollDyPx) else 0f
             val (panConsumedX, _) = if (abs(scrollDxPx) > 0.05f) {
@@ -933,7 +978,23 @@ private fun ContinuousVerticalPdfStage(
             (-panConsumedX) to consumedY
         }
         onDispose {
+            primaryScrollHolder.readPosition = { PdfPrimaryScrollPosition() }
             autoScrollExecutorHolder.execute = { _, _ -> 0f to 0f }
+        }
+    }
+
+    // Apply focal-anchored vertical scroll synchronously in the same measure/layout frame as zoom
+    var lastAppliedFocalNonce by remember(state.uriReference) { mutableStateOf(0L) }
+    val focalTarget = state.focalScrollTarget
+    if (focalTarget != null && focalTarget.nonce != lastAppliedFocalNonce && state.pageCount > 0) {
+        SideEffect {
+            if (focalTarget.nonce != lastAppliedFocalNonce) {
+                lastAppliedFocalNonce = focalTarget.nonce
+                listState.requestScrollToItem(
+                    index = focalTarget.itemIndex.coerceIn(0, (state.pageCount - 1).coerceAtLeast(0)),
+                    scrollOffset = focalTarget.itemScrollOffsetPx.coerceAtLeast(0)
+                )
+            }
         }
     }
 
@@ -964,10 +1025,18 @@ private fun ContinuousVerticalPdfStage(
                 viewportStartPx = info.viewportStartOffset,
                 viewportEndPx = info.viewportEndOffset
             )
-            visibleSet to dominant
+            Triple(
+                visibleSet to dominant,
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset
+            )
         }
             .distinctUntilChanged()
-            .collect { (visibleSet, dominant) ->
+            .collect { (pageInfo, firstIdx, firstOffset) ->
+                if (!currentIsPinchActive) {
+                    currentOnPrimaryScrollChanged(firstIdx, firstOffset)
+                }
+                val (visibleSet, dominant) = pageInfo
                 if (visibleSet.isNotEmpty()) {
                     currentOnVisibleChanged(visibleSet, dominant)
                 }
@@ -1056,6 +1125,8 @@ private fun TwoPageSpreadPdfStage(
     availableWidthPx: Float,
     onSingleFingerPan: (Float, Float) -> Pair<Float, Float>,
     autoScrollExecutorHolder: ViewportAutoScrollExecutorHolder,
+    primaryScrollHolder: ViewportPrimaryScrollHolder,
+    onPrimaryScrollPositionChanged: (Int, Int) -> Unit,
     onVisiblePagesChanged: (Set<Int>, Int?) -> Unit,
     onPagePositioned: (Int, LayoutCoordinates) -> Unit,
     onPageDisposed: (Int) -> Unit,
@@ -1071,8 +1142,16 @@ private fun TwoPageSpreadPdfStage(
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialRow)
     val currentOnVisibleChanged by rememberUpdatedState(onVisiblePagesChanged)
     val currentOnSingleFingerPan by rememberUpdatedState(onSingleFingerPan)
+    val currentOnPrimaryScrollChanged by rememberUpdatedState(onPrimaryScrollPositionChanged)
+    val currentIsPinchActive by rememberUpdatedState(state.isPinchActive)
 
-    DisposableEffect(autoScrollExecutorHolder, listState) {
+    DisposableEffect(autoScrollExecutorHolder, primaryScrollHolder, listState) {
+        primaryScrollHolder.readPosition = {
+            PdfPrimaryScrollPosition(
+                firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                firstVisibleItemScrollOffsetPx = listState.firstVisibleItemScrollOffset
+            )
+        }
         autoScrollExecutorHolder.execute = { scrollDxPx, scrollDyPx ->
             val consumedY = if (abs(scrollDyPx) > 0.05f) listState.scrollBy(scrollDyPx) else 0f
             val (panConsumedX, _) = if (abs(scrollDxPx) > 0.05f) {
@@ -1083,7 +1162,22 @@ private fun TwoPageSpreadPdfStage(
             (-panConsumedX) to consumedY
         }
         onDispose {
+            primaryScrollHolder.readPosition = { PdfPrimaryScrollPosition() }
             autoScrollExecutorHolder.execute = { _, _ -> 0f to 0f }
+        }
+    }
+
+    var lastAppliedFocalNonce by remember(state.uriReference) { mutableStateOf(0L) }
+    val focalTarget = state.focalScrollTarget
+    if (focalTarget != null && focalTarget.nonce != lastAppliedFocalNonce && spreadRows.isNotEmpty()) {
+        SideEffect {
+            if (focalTarget.nonce != lastAppliedFocalNonce) {
+                lastAppliedFocalNonce = focalTarget.nonce
+                listState.requestScrollToItem(
+                    index = focalTarget.itemIndex.coerceIn(0, (spreadRows.size - 1).coerceAtLeast(0)),
+                    scrollOffset = focalTarget.itemScrollOffsetPx.coerceAtLeast(0)
+                )
+            }
         }
     }
 
@@ -1121,10 +1215,18 @@ private fun TwoPageSpreadPdfStage(
                 viewportStartPx = info.viewportStartOffset,
                 viewportEndPx = info.viewportEndOffset
             )
-            visibleSet to dominant
+            Triple(
+                visibleSet to dominant,
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset
+            )
         }
             .distinctUntilChanged()
-            .collect { (visibleSet, dominant) ->
+            .collect { (pageInfo, firstIdx, firstOffset) ->
+                if (!currentIsPinchActive) {
+                    currentOnPrimaryScrollChanged(firstIdx, firstOffset)
+                }
+                val (visibleSet, dominant) = pageInfo
                 if (visibleSet.isNotEmpty()) {
                     currentOnVisibleChanged(visibleSet, dominant)
                 }
@@ -1231,6 +1333,8 @@ private fun ContinuousHorizontalPdfStage(
     availableHeightPx: Float,
     onSingleFingerPan: (Float, Float) -> Pair<Float, Float>,
     autoScrollExecutorHolder: ViewportAutoScrollExecutorHolder,
+    primaryScrollHolder: ViewportPrimaryScrollHolder,
+    onPrimaryScrollPositionChanged: (Int, Int) -> Unit,
     onVisiblePagesChanged: (Set<Int>, Int?) -> Unit,
     onPagePositioned: (Int, LayoutCoordinates) -> Unit,
     onPageDisposed: (Int) -> Unit,
@@ -1240,8 +1344,16 @@ private fun ContinuousHorizontalPdfStage(
     val listState = rememberLazyListState(initialFirstVisibleItemIndex = state.currentPageIndex)
     val currentOnVisibleChanged by rememberUpdatedState(onVisiblePagesChanged)
     val currentOnSingleFingerPan by rememberUpdatedState(onSingleFingerPan)
+    val currentOnPrimaryScrollChanged by rememberUpdatedState(onPrimaryScrollPositionChanged)
+    val currentIsPinchActive by rememberUpdatedState(state.isPinchActive)
 
-    DisposableEffect(autoScrollExecutorHolder, listState) {
+    DisposableEffect(autoScrollExecutorHolder, primaryScrollHolder, listState) {
+        primaryScrollHolder.readPosition = {
+            PdfPrimaryScrollPosition(
+                firstVisibleItemIndex = listState.firstVisibleItemIndex,
+                firstVisibleItemScrollOffsetPx = listState.firstVisibleItemScrollOffset
+            )
+        }
         autoScrollExecutorHolder.execute = { scrollDxPx, scrollDyPx ->
             val consumedX = if (abs(scrollDxPx) > 0.05f) listState.scrollBy(scrollDxPx) else 0f
             val (_, panConsumedY) = if (abs(scrollDyPx) > 0.05f) {
@@ -1252,7 +1364,22 @@ private fun ContinuousHorizontalPdfStage(
             consumedX to (-panConsumedY)
         }
         onDispose {
+            primaryScrollHolder.readPosition = { PdfPrimaryScrollPosition() }
             autoScrollExecutorHolder.execute = { _, _ -> 0f to 0f }
+        }
+    }
+
+    var lastAppliedFocalNonce by remember(state.uriReference) { mutableStateOf(0L) }
+    val focalTarget = state.focalScrollTarget
+    if (focalTarget != null && focalTarget.nonce != lastAppliedFocalNonce && state.pageCount > 0) {
+        SideEffect {
+            if (focalTarget.nonce != lastAppliedFocalNonce) {
+                lastAppliedFocalNonce = focalTarget.nonce
+                listState.requestScrollToItem(
+                    index = focalTarget.itemIndex.coerceIn(0, (state.pageCount - 1).coerceAtLeast(0)),
+                    scrollOffset = focalTarget.itemScrollOffsetPx.coerceAtLeast(0)
+                )
+            }
         }
     }
 
@@ -1283,10 +1410,18 @@ private fun ContinuousHorizontalPdfStage(
                 viewportStartPx = info.viewportStartOffset,
                 viewportEndPx = info.viewportEndOffset
             )
-            visibleSet to dominant
+            Triple(
+                visibleSet to dominant,
+                listState.firstVisibleItemIndex,
+                listState.firstVisibleItemScrollOffset
+            )
         }
             .distinctUntilChanged()
-            .collect { (visibleSet, dominant) ->
+            .collect { (pageInfo, firstIdx, firstOffset) ->
+                if (!currentIsPinchActive) {
+                    currentOnPrimaryScrollChanged(firstIdx, firstOffset)
+                }
+                val (visibleSet, dominant) = pageInfo
                 if (visibleSet.isNotEmpty()) {
                     currentOnVisibleChanged(visibleSet, dominant)
                 }

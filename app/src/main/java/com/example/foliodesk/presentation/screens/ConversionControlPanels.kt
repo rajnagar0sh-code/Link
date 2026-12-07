@@ -468,7 +468,12 @@ fun PdfToTxtControlPanel(
             }
         }
 
-        if (conv.pdfToTxtEnableOcr && (uiState.ocrInspection?.scannedPageIndices?.isNotEmpty() == true || uiState.pendingOcrModelConsent != null)) {
+        if (conv.pdfToTxtEnableOcr && (
+                uiState.ocrInspection?.scannedPageIndices?.isNotEmpty() == true ||
+                    uiState.ocrInspection?.mixedContentPageIndices?.isNotEmpty() == true ||
+                    uiState.pendingOcrModelConsent != null
+                )
+        ) {
             OcrPdfConfigPanel(
                 languageMode = uiState.ocrLanguageMode,
                 selectedManualLanguageCodes = uiState.selectedManualLanguageCodes,
@@ -487,7 +492,8 @@ fun PdfToTxtControlPanel(
                 onDeleteModel = viewModel::deleteOcrModel,
                 onToggleForceReOcr = {},
                 onApproveConsentAndResume = viewModel::approveAndDownloadMissingModelsThenResume,
-                onDismissConsent = viewModel::dismissOcrModelConsent
+                onDismissConsent = viewModel::dismissOcrModelConsent,
+                handwritingDescriptor = uiState.handwritingDescriptor
             )
         }
     }

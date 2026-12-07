@@ -34,10 +34,13 @@ import com.example.foliodesk.platform.android.pdf.AndroidPdfRendererEngine
 import com.example.foliodesk.platform.android.pdf.PdfDocumentWorkspaceActions
 import com.example.foliodesk.platform.android.pdf.PdfThumbnailProvider
 import com.example.foliodesk.platform.android.pdf.PdfViewerEngine
+import com.example.foliodesk.core.shared.ocr.HandwritingOcrProvider
 import com.example.foliodesk.core.shared.ocr.OcrModelManager
 import com.example.foliodesk.core.shared.ocr.OcrProcessingEngine
+import com.example.foliodesk.core.shared.ocr.UnavailableHandwritingOcrProvider
 import com.example.foliodesk.platform.android.ocr.AndroidOcrModelManager
 import com.example.foliodesk.platform.android.ocr.OcrPdfOperation
+import com.example.foliodesk.platform.android.ocr.PdfPageRegionAnalyzer
 import com.example.foliodesk.platform.android.ocr.SearchablePdfTextLayerWriter
 import com.example.foliodesk.platform.android.ocr.TesseractAndroidOcrEngine
 import com.example.foliodesk.core.shared.domain.registry.Phase1ToolCatalog
@@ -59,7 +62,8 @@ import com.example.foliodesk.platform.android.processing.PdfFileIo
 class WorkspaceContainer(
     context: Context,
     ocrModelManagerOverride: OcrModelManager? = null,
-    ocrProcessingEngineOverride: OcrProcessingEngine? = null
+    ocrProcessingEngineOverride: OcrProcessingEngine? = null,
+    handwritingOcrProviderOverride: HandwritingOcrProvider? = null
 ) {
     private val appContext = context.applicationContext
 
@@ -106,13 +110,20 @@ class WorkspaceContainer(
         logger = logger
     )
 
+    val handwritingOcrProvider: HandwritingOcrProvider =
+        handwritingOcrProviderOverride ?: UnavailableHandwritingOcrProvider()
+
+    val pdfPageRegionAnalyzer: PdfPageRegionAnalyzer = PdfPageRegionAnalyzer()
+
     val ocrPdfOperation: OcrPdfOperation = OcrPdfOperation(
         context = appContext,
         fileIo = pdfFileIo,
         modelManager = ocrModelManager,
         ocrEngine = ocrProcessingEngine,
         textLayerWriter = searchablePdfTextLayerWriter,
-        logger = logger
+        logger = logger,
+        regionAnalyzer = pdfPageRegionAnalyzer,
+        handwritingProvider = handwritingOcrProvider
     )
 
     val conversionOperations = listOf(
@@ -144,7 +155,8 @@ class WorkspaceContainer(
             fileIo = pdfFileIo,
             modelManager = ocrModelManager,
             ocrEngine = ocrProcessingEngine,
-            logger = logger
+            logger = logger,
+            regionAnalyzer = pdfPageRegionAnalyzer
         ),
         TxtToPdfOperation(
             context = appContext,

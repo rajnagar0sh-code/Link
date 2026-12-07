@@ -395,13 +395,17 @@ fun PdfViewerScreen(
                     }
                     PdfPageCanvasStage(
                         state = state,
-                        onViewportSizeChanged = viewModel::updateViewportSize,
-                        onBeginPinch = viewModel::beginPinchSession,
+                        onViewportSizeChanged = { w, h -> viewModel.updateViewportSize(w, h) },
+                        onViewportMetricsChanged = viewModel::updateViewportSize,
+                        onPrimaryScrollPositionChanged = viewModel::onPrimaryScrollPositionChanged,
+                        onBeginPinch = { idA, ax, ay, idB, bx, by ->
+                            viewModel.beginPinchSession(idA, ax, ay, idB, bx, by)
+                        },
                         onUpdatePinch = viewModel::updatePinchSession,
                         onEndPinch = viewModel::endPinchSession,
                         onStepZoomFrame = viewModel::stepZoomFrame,
                         onSingleFingerPan = viewModel::onSingleFingerPan,
-                        onDoubleTap = viewModel::onDoubleTap,
+                        onDoubleTap = { tx, ty -> viewModel.onDoubleTap(tx, ty) },
                         onLongPressSelectWord = viewModel::selectWordAt,
                         onDragSelectionHandle = viewModel::updateSelectionHandle,
                         onTapOutsideText = viewModel::clearTextSelection,
