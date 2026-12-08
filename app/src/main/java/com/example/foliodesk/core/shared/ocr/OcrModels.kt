@@ -130,7 +130,12 @@ data class OcrPageResult(
     val source: OcrTextSource = OcrTextSource.OCR,
     val detectedScripts: List<OcrDetectedScript> = emptyList(),
     val appliedModelCodes: List<String> = emptyList(),
-    val variantsAttempted: Int = 1
+    val variantsAttempted: Int = 1,
+    val appliedOrientationCorrectionDegrees: Int = 0,
+    val psmModesAttempted: List<Int> = emptyList(),
+    val perPassWordCounts: List<Int> = emptyList(),
+    val perPassMeanConfidences: List<Float?> = emptyList(),
+    val tesseractInitSucceeded: Boolean? = null
 )
 
 enum class OcrModelInstallState {
@@ -216,7 +221,10 @@ data class OcrPageScriptDetection(
     val isUncertain: Boolean = false,
     val uncertaintyReason: String? = null,
     val rotateDegrees: Int = 0,
-    val orientationConfidence: Float = 0f
+    val orientationConfidence: Float = 0f,
+    val failureCategory: OcrFailureCategory = OcrFailureCategory.NONE,
+    val rawOsdOutput: String? = null,
+    val osdInitSucceeded: Boolean? = null
 ) {
     val hasConfidentDetection: Boolean
         get() = !isUncertain && detectedScripts.isNotEmpty()
@@ -231,7 +239,11 @@ data class OcrProcessingRequest(
 
 sealed interface OcrProcessingResult {
     data class Success(val pageResult: OcrPageResult) : OcrProcessingResult
-    data class Failure(val reason: String, val recoverable: Boolean = false) : OcrProcessingResult
+    data class Failure(
+        val reason: String,
+        val recoverable: Boolean = false,
+        val failureCategory: OcrFailureCategory = OcrFailureCategory.INIT_FAILED
+    ) : OcrProcessingResult
 }
 
 /**
@@ -270,7 +282,8 @@ data class OcrDocumentInspection(
 
 /**
  * Per-page diagnostic telemetry distinguishing genuinely blank pages from OCR-required pages
- * that yielded zero recognized words or low-confidence output.
+ * that yielded zero recognized words, low-confidence output, resolution strategy, rotation
+ * pipeline details, and Tesseract pass diagnostics.
  */
 data class OcrPageDiagnostics(
     val pageIndex: Int,
@@ -286,7 +299,19 @@ data class OcrPageDiagnostics(
     val averageConfidence: Float? = null,
     val appliedOrientationCorrectionDegrees: Int = 0,
     val hadZeroWordsDespiteVisibleContent: Boolean = false,
-    val lowConfidenceWarning: Boolean = false
+    val lowConfidenceWarning: Boolean = false,
+    val pdfPageRotationDegrees: Int = 0,
+    val sourceResolutionStrategy: OcrSourceResolutionStrategy? = null,
+    val effectiveRenderDpi: Float? = null,
+    val inputImageWidthPx: Int = 0,
+    val inputImageHeightPx: Int = 0,
+    val stripCount: Int = 1,
+    val resolvedModelCodes: List<String> = emptyList(),
+    val psmModesAttempted: List<Int> = emptyList(),
+    val perPassWordCounts: List<Int> = emptyList(),
+    val perPassMeanConfidences: List<Float?> = emptyList(),
+    val tesseractInitSucceeded: Boolean? = null,
+    val failureCategory: OcrFailureCategory = OcrFailureCategory.NONE
 )
 
 data class OcrJobSummary(
@@ -313,5 +338,8 @@ data class OcrJobSummary(
     val zeroWordOcrPages: List<Int> = emptyList(),
     val lowConfidencePages: List<Int> = emptyList(),
     val wordsEmbeddedCount: Int = recognizedWordCount,
-    val perPageDiagnostics: List<OcrPageDiagnostics> = emptyList()
+    val perPageDiagnostics: List<OcrPageDiagnostics> = emptyList(),
+    val selectedLanguageCodes: List<String> = emptyList(),
+    val installedModelCodes: Set<String> = emptySet(),
+    val tessdataDirectoryPath: String? = null
 )

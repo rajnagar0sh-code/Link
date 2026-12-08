@@ -629,7 +629,11 @@ class Phase22OcrAndSmartReaderRobolectricTest {
         val rotSuccess = rotResult as ProcessingResult.Success
         assertEquals(1, rotSuccess.ocrSummary!!.blankOrEmptyPages)
 
-        val rotOutFile = File(Uri.parse(rotSuccess.artifacts.first().uriReference).path!!)
+        val rotOutFile = rotContainer.pdfFileIo.materializeInput(
+            rotSuccess.artifacts.first().uriReference,
+            workDir,
+            "rot_crop_verify"
+        ).getOrThrow()
         PDDocument.load(rotOutFile).use { doc ->
             assertEquals(listOf(90, 180, 270, 0), (0 until 4).map { doc.getPage(it).rotation })
             val layers = PositionedPdfTextExtractor().extractAllPageLayers(doc)

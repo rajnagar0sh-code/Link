@@ -125,7 +125,9 @@ class SearchablePdfTextLayerWriter(
 
     /**
      * Appends invisible Unicode OCR words onto [page] aligned with [pageResult]'s normalized
-     * visual coordinates, accounting accurately for `cropBox` and `page.rotation` (0/90/180/270).
+     * visual coordinates, accounting accurately for `cropBox`, inherited `page.rotation`
+     * (0/90/180/270), and any OSD sideways-scan orientation correction
+     * (`pageResult.appliedOrientationCorrectionDegrees`).
      *
      * Returns the number of words successfully embedded on the page.
      */
@@ -142,10 +144,12 @@ class SearchablePdfTextLayerWriter(
         val lly = cropBox.lowerLeftY
         val boxW = cropBox.width.coerceAtLeast(1f)
         val boxH = cropBox.height.coerceAtLeast(1f)
-        val rotation = AndroidPdfFileIo.normalizeRotation(page.rotation)
+        val pageRotation = AndroidPdfFileIo.normalizeRotation(page.rotation)
+        val osdRotation = AndroidPdfFileIo.normalizeRotation(pageResult.appliedOrientationCorrectionDegrees)
+        val effectiveRotation = (pageRotation + osdRotation) % 360
 
-        val visualWidthPts = if (rotation == 90 || rotation == 270) boxH else boxW
-        val visualHeightPts = if (rotation == 90 || rotation == 270) boxW else boxH
+        val effectiveVisualWidthPts = if (effectiveRotation == 90 || effectiveRotation == 270) boxH else boxW
+        val effectiveVisualHeightPts = if (effectiveRotation == 90 || effectiveRotation == 270) boxW else boxH
 
         var embeddedCount = 0
 
@@ -167,9 +171,17 @@ class SearchablePdfTextLayerWriter(
                 if (encodableText.isEmpty()) continue
                 val pdfVisualText = prepareForPdfVisualOrder(encodableText)
 
-                val box = word.boundingBox.clamped()
-                val targetWordHeightPts = (box.height * visualHeightPts).coerceIn(4f, visualHeightPts * 0.5f)
-                val targetWordWidthPts = (box.width * visualWidthPts).coerceAtLeast(2f)
+                // Project visual-page normalized box into the word's upright reading space
+                // when OSD rotated a sideways raster scan inside a /Rotate=0 (or rotated) page.
+                val box = projectVisualBoxToOsdUpright(
+                    box = word.boundingBox.clamped(),
+                    osdClockwiseRotationDegrees = osdRotation
+                )
+                if (!box.isValid) continue
+
+                val targetWordHeightPts = (box.height * effectiveVisualHeightPts)
+                    .coerceIn(4f, effectiveVisualHeightPts * 0.5f)
+                val targetWordWidthPts = (box.width * effectiveVisualWidthPts).coerceAtLeast(2f)
 
                 val baselineNormY = (box.bottom - box.height * 0.18f).coerceIn(0f, 1f)
                 val startNormX = box.left.coerceIn(0f, 1f)
@@ -192,7 +204,7 @@ class SearchablePdfTextLayerWriter(
                     lly = lly,
                     boxW = boxW,
                     boxH = boxH,
-                    rotation = rotation
+                    rotation = effectiveRotation
                 )
 
                 val wroteWord = runCatching {
@@ -214,6 +226,38 @@ class SearchablePdfTextLayerWriter(
         }
 
         return embeddedCount
+    }
+
+    /**
+     * Exact inverse of `OcrAutoDetectionPipeline.remapBoundingBoxFromRotatedImage`: maps a
+     * normalized `[0..1]` box from visual page space into the upright reading coordinate frame
+     * obtained by rotating the visual page clockwise by [osdClockwiseRotationDegrees].
+     */
+    private fun projectVisualBoxToOsdUpright(
+        box: com.example.foliodesk.core.shared.ocr.OcrBoundingBox,
+        osdClockwiseRotationDegrees: Int
+    ): com.example.foliodesk.core.shared.ocr.OcrBoundingBox {
+        return when (AndroidPdfFileIo.normalizeRotation(osdClockwiseRotationDegrees)) {
+            90 -> com.example.foliodesk.core.shared.ocr.OcrBoundingBox(
+                left = 1f - box.bottom,
+                top = box.left,
+                right = 1f - box.top,
+                bottom = box.right
+            ).clamped()
+            180 -> com.example.foliodesk.core.shared.ocr.OcrBoundingBox(
+                left = 1f - box.right,
+                top = 1f - box.bottom,
+                right = 1f - box.left,
+                bottom = 1f - box.top
+            ).clamped()
+            270 -> com.example.foliodesk.core.shared.ocr.OcrBoundingBox(
+                left = box.top,
+                top = 1f - box.right,
+                right = box.bottom,
+                bottom = 1f - box.left
+            ).clamped()
+            else -> box
+        }
     }
 
     private fun computePdfTextMatrix(

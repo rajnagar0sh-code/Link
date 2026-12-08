@@ -1,6 +1,10 @@
 package com.example.foliodesk.presentation.screens
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -66,9 +70,13 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import com.example.R
 import com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode
 import com.example.foliodesk.core.shared.domain.viewer.PdfAutoScrollConfig
@@ -161,6 +169,8 @@ fun PdfPageCanvasStage(
     onPreviewsCommitted: (Set<Bitmap>) -> Unit,
     onTilesCommitted: (Set<Bitmap>) -> Unit,
     onRetryPageRender: (Int) -> Unit = {},
+    isExternalPageScrubbing: Boolean = false,
+    externalActivePageOverlayIndex: Int? = null,
     onCanvasRecomposedForTesting: (() -> Unit)? = null
 ) {
     if (onCanvasRecomposedForTesting != null) {
@@ -235,6 +245,33 @@ fun PdfPageCanvasStage(
     val currentOnDragHandle by rememberUpdatedState(onDragSelectionHandle)
     val currentOnTapOutside by rememberUpdatedState(onTapOutsideText)
     val currentOnVisiblePageRectsUpdated by rememberUpdatedState(onVisiblePageRectsUpdated)
+
+    var isListScrolling by remember(state.uriReference, state.pageLayoutMode) { mutableStateOf(false) }
+    var isLivePageIndicatorVisible by remember(state.uriReference) { mutableStateOf(false) }
+    var lastIndicatorPageIndex by remember(state.uriReference) { mutableStateOf(state.currentPageIndex) }
+
+    LaunchedEffect(
+        isListScrolling,
+        isExternalPageScrubbing,
+        state.currentPageIndex,
+        state.pageCount
+    ) {
+        if (state.pageCount <= 1) {
+            isLivePageIndicatorVisible = false
+            return@LaunchedEffect
+        }
+        val pageChanged = state.currentPageIndex != lastIndicatorPageIndex
+        if (pageChanged) {
+            lastIndicatorPageIndex = state.currentPageIndex
+        }
+        if (isListScrolling || isExternalPageScrubbing) {
+            isLivePageIndicatorVisible = true
+        } else if (pageChanged || isLivePageIndicatorVisible) {
+            isLivePageIndicatorVisible = true
+            delay(LIVE_PAGE_INDICATOR_HIDE_DELAY_MS)
+            isLivePageIndicatorVisible = false
+        }
+    }
 
     // Immediately stop any active auto-scroll if selection is cleared, layout changes, or document changes
     LaunchedEffect(state.textSelection == null, state.pageLayoutMode, state.uriReference) {
@@ -663,6 +700,7 @@ fun PdfPageCanvasStage(
                         primaryScrollHolder = primaryScrollHolder,
                         onPrimaryScrollPositionChanged = onPrimaryScrollPositionChanged,
                         onVisiblePagesChanged = onVisiblePagesChanged,
+                        onScrollInProgressChanged = { scrolling -> isListScrolling = scrolling },
                         onPagePositioned = registerPageRect,
                         onPageDisposed = unregisterPageRect,
                         onRetryPageRender = onRetryPageRender
@@ -678,6 +716,7 @@ fun PdfPageCanvasStage(
                         primaryScrollHolder = primaryScrollHolder,
                         onPrimaryScrollPositionChanged = onPrimaryScrollPositionChanged,
                         onVisiblePagesChanged = onVisiblePagesChanged,
+                        onScrollInProgressChanged = { scrolling -> isListScrolling = scrolling },
                         onPagePositioned = registerPageRect,
                         onPageDisposed = unregisterPageRect,
                         onRetryPageRender = onRetryPageRender
@@ -694,6 +733,7 @@ fun PdfPageCanvasStage(
                         primaryScrollHolder = primaryScrollHolder,
                         onPrimaryScrollPositionChanged = onPrimaryScrollPositionChanged,
                         onVisiblePagesChanged = onVisiblePagesChanged,
+                        onScrollInProgressChanged = { scrolling -> isListScrolling = scrolling },
                         onPagePositioned = registerPageRect,
                         onPageDisposed = unregisterPageRect,
                         onRetryPageRender = onRetryPageRender
@@ -761,14 +801,65 @@ fun PdfPageCanvasStage(
         // Responsive contextual selection action bar — intelligently docks at top or bottom so it
         // never covers top toolbar controls, bottom deck, or active selection handles
         val activeSelection = state.textSelection
-        if (activeSelection != null && activeSelection.isNonEmpty) {
+        val hasActiveSelection = activeSelection != null && activeSelection.isNonEmpty
+        val dockSelectionBarAtBottom = if (hasActiveSelection) {
             val topClearanceThresholdPx = with(density) { 80.dp.toPx() }
-            val dockAtBottom = shouldDockSelectionBarAtBottom(
+            shouldDockSelectionBarAtBottom(
                 selection = activeSelection,
                 pageRectInViewport = pageRectsInViewport[activeSelection.pageIndex],
                 viewportHeightPx = state.viewportHeightPx,
                 barClearancePx = topClearanceThresholdPx
             )
+        } else {
+            false
+        }
+
+        // Live floating current-page indicator pill while scrolling or scrubbing slider.
+        // Strictly non-interactive so touch, zoom, scroll, and text selection pass through unobstructed.
+        val indicatorPageIdx = if (isExternalPageScrubbing && externalActivePageOverlayIndex != null) {
+            externalActivePageOverlayIndex.coerceIn(0, (state.pageCount - 1).coerceAtLeast(0))
+        } else {
+            state.currentPageIndex.coerceIn(0, (state.pageCount - 1).coerceAtLeast(0))
+        }
+        val indicatorAlignment = if (hasActiveSelection && !dockSelectionBarAtBottom) {
+            Alignment.BottomCenter
+        } else {
+            Alignment.TopCenter
+        }
+        AnimatedVisibility(
+            visible = isLivePageIndicatorVisible && state.pageCount > 1,
+            enter = fadeIn(animationSpec = tween(durationMillis = 120)),
+            exit = fadeOut(animationSpec = tween(durationMillis = 220)),
+            modifier = Modifier
+                .align(indicatorAlignment)
+                .padding(
+                    top = if (indicatorAlignment == Alignment.TopCenter) 12.dp else 0.dp,
+                    bottom = if (indicatorAlignment == Alignment.BottomCenter) 14.dp else 0.dp
+                )
+        ) {
+            val pillLabel = "Page ${indicatorPageIdx + 1} / ${state.pageCount}"
+            Surface(
+                shape = RoundedCornerShape(percent = 50),
+                color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.90f),
+                contentColor = MaterialTheme.colorScheme.inverseOnSurface,
+                shadowElevation = 4.dp,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .semantics(mergeDescendants = true) {
+                        contentDescription = "Page ${indicatorPageIdx + 1} of ${state.pageCount}"
+                    }
+                    .testTag("viewer_live_page_indicator")
+            ) {
+                Text(
+                    text = pillLabel,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+            }
+        }
+
+        if (hasActiveSelection) {
             PdfSelectionActionBar(
                 onCopy = onCopySelection,
                 onSelectAll = onSelectAllSelection,
@@ -777,11 +868,11 @@ fun PdfPageCanvasStage(
                 onClear = onClearSelection,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .align(if (dockAtBottom) Alignment.BottomCenter else Alignment.TopCenter)
+                    .align(if (dockSelectionBarAtBottom) Alignment.BottomCenter else Alignment.TopCenter)
                     .padding(
-                        top = if (dockAtBottom) 0.dp else 8.dp,
+                        top = if (dockSelectionBarAtBottom) 0.dp else 8.dp,
                         bottom = when {
-                            !dockAtBottom -> 0.dp
+                            !dockSelectionBarAtBottom -> 0.dp
                             state.feedbackMessage != null -> 72.dp
                             else -> 12.dp
                         },
@@ -792,6 +883,8 @@ fun PdfPageCanvasStage(
         }
     }
 }
+
+private const val LIVE_PAGE_INDICATOR_HIDE_DELAY_MS = 1100L
 
 /**
  * Decides whether the floating selection bar should dock at the bottom of the canvas instead of
@@ -950,6 +1043,7 @@ private fun ContinuousVerticalPdfStage(
     primaryScrollHolder: ViewportPrimaryScrollHolder,
     onPrimaryScrollPositionChanged: (Int, Int) -> Unit,
     onVisiblePagesChanged: (Set<Int>, Int?) -> Unit,
+    onScrollInProgressChanged: (Boolean) -> Unit,
     onPagePositioned: (Int, LayoutCoordinates) -> Unit,
     onPageDisposed: (Int) -> Unit,
     onRetryPageRender: (Int) -> Unit
@@ -959,6 +1053,7 @@ private fun ContinuousVerticalPdfStage(
     val currentOnVisibleChanged by rememberUpdatedState(onVisiblePagesChanged)
     val currentOnSingleFingerPan by rememberUpdatedState(onSingleFingerPan)
     val currentOnPrimaryScrollChanged by rememberUpdatedState(onPrimaryScrollPositionChanged)
+    val currentOnScrollInProgressChanged by rememberUpdatedState(onScrollInProgressChanged)
     val currentIsPinchActive by rememberUpdatedState(state.isPinchActive)
 
     DisposableEffect(autoScrollExecutorHolder, primaryScrollHolder, listState) {
@@ -978,6 +1073,7 @@ private fun ContinuousVerticalPdfStage(
             (-panConsumedX) to consumedY
         }
         onDispose {
+            currentOnScrollInProgressChanged(false)
             primaryScrollHolder.readPosition = { PdfPrimaryScrollPosition() }
             autoScrollExecutorHolder.execute = { _, _ -> 0f to 0f }
         }
@@ -1006,6 +1102,14 @@ private fun ContinuousVerticalPdfStage(
         } else {
             listState.scrollToItem(targetIdx)
         }
+    }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                currentOnScrollInProgressChanged(scrolling)
+            }
     }
 
     LaunchedEffect(listState, state.pageCount) {
@@ -1128,6 +1232,7 @@ private fun TwoPageSpreadPdfStage(
     primaryScrollHolder: ViewportPrimaryScrollHolder,
     onPrimaryScrollPositionChanged: (Int, Int) -> Unit,
     onVisiblePagesChanged: (Set<Int>, Int?) -> Unit,
+    onScrollInProgressChanged: (Boolean) -> Unit,
     onPagePositioned: (Int, LayoutCoordinates) -> Unit,
     onPageDisposed: (Int) -> Unit,
     onRetryPageRender: (Int) -> Unit
@@ -1143,6 +1248,7 @@ private fun TwoPageSpreadPdfStage(
     val currentOnVisibleChanged by rememberUpdatedState(onVisiblePagesChanged)
     val currentOnSingleFingerPan by rememberUpdatedState(onSingleFingerPan)
     val currentOnPrimaryScrollChanged by rememberUpdatedState(onPrimaryScrollPositionChanged)
+    val currentOnScrollInProgressChanged by rememberUpdatedState(onScrollInProgressChanged)
     val currentIsPinchActive by rememberUpdatedState(state.isPinchActive)
 
     DisposableEffect(autoScrollExecutorHolder, primaryScrollHolder, listState) {
@@ -1190,6 +1296,14 @@ private fun TwoPageSpreadPdfStage(
         } else {
             listState.scrollToItem(targetRow)
         }
+    }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                currentOnScrollInProgressChanged(scrolling)
+            }
     }
 
     LaunchedEffect(listState, spreadRows) {
@@ -1336,6 +1450,7 @@ private fun ContinuousHorizontalPdfStage(
     primaryScrollHolder: ViewportPrimaryScrollHolder,
     onPrimaryScrollPositionChanged: (Int, Int) -> Unit,
     onVisiblePagesChanged: (Set<Int>, Int?) -> Unit,
+    onScrollInProgressChanged: (Boolean) -> Unit,
     onPagePositioned: (Int, LayoutCoordinates) -> Unit,
     onPageDisposed: (Int) -> Unit,
     onRetryPageRender: (Int) -> Unit
@@ -1345,6 +1460,7 @@ private fun ContinuousHorizontalPdfStage(
     val currentOnVisibleChanged by rememberUpdatedState(onVisiblePagesChanged)
     val currentOnSingleFingerPan by rememberUpdatedState(onSingleFingerPan)
     val currentOnPrimaryScrollChanged by rememberUpdatedState(onPrimaryScrollPositionChanged)
+    val currentOnScrollInProgressChanged by rememberUpdatedState(onScrollInProgressChanged)
     val currentIsPinchActive by rememberUpdatedState(state.isPinchActive)
 
     DisposableEffect(autoScrollExecutorHolder, primaryScrollHolder, listState) {
@@ -1391,6 +1507,14 @@ private fun ContinuousHorizontalPdfStage(
         } else {
             listState.scrollToItem(targetIdx)
         }
+    }
+
+    LaunchedEffect(listState) {
+        snapshotFlow { listState.isScrollInProgress }
+            .distinctUntilChanged()
+            .collect { scrolling ->
+                currentOnScrollInProgressChanged(scrolling)
+            }
     }
 
     LaunchedEffect(listState, state.pageCount) {

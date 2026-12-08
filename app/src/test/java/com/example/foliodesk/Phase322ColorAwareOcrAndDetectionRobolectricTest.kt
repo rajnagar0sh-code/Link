@@ -242,10 +242,10 @@ class Phase322ColorAwareOcrAndDetectionRobolectricTest {
 
     @Test
     fun `versioning matches Phase 3_2_2 and preserves tool catalog and honest handwriting status`() {
-        assertEquals("Phase 3.2.2", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.2.2-dev", BrandIdentity.VERSION_LABEL)
-        assertEquals("0.3.2.2-dev", BuildConfig.VERSION_NAME)
-        assertEquals(11, BuildConfig.VERSION_CODE)
+        assertEquals("Phase 3.2.2.1", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.3.2.2.1-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("0.3.2.2.1-dev", BuildConfig.VERSION_NAME)
+        assertEquals(12, BuildConfig.VERSION_CODE)
 
         val tools = Phase1ToolCatalog.entries
         assertEquals(53, tools.size)
@@ -776,8 +776,8 @@ class Phase322ColorAwareOcrAndDetectionRobolectricTest {
         ).getOrThrow()
         PDDocument.load(outFile).use { outDoc ->
             assertEquals("Output PDF page rotation must remain untouched (0°)", 0, outDoc.getPage(0).rotation)
-            val text = PDFTextStripper().getText(outDoc)
-            assertTrue("Recovered token must be searchable", text.contains("RotatedRecoveredToken"))
+            val text = PDFTextStripper().apply { sortByPosition = true }.getText(outDoc)
+            assertTrue("Recovered token must be searchable, got: [$text]", text.contains("RotatedRecoveredToken"))
         }
     }
 

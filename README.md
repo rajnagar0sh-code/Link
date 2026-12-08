@@ -2,7 +2,7 @@
 
 FolioDesk is an independent, offline-first Android PDF & document workspace built with Kotlin, Jetpack Compose, Material 3, Room, DataStore, PDFBox-Android, Android `PdfRenderer`, and Tesseract4Android.
 
-- **Current Release:** Phase 3.2.2 (`0.3.2.2-dev`, `versionCode = 11`)
+- **Current Release:** Phase 3.2.2.1 (`0.3.2.2.1-dev`, `versionCode = 12`)
 - **Application ID:** `com.aistudio.foliodesk.vkmqrx`
 - **Next Planned Major Phase:** Phase 4 — Document Editing & Security (not yet started)
 
@@ -26,13 +26,14 @@ FolioDesk is an independent, offline-first Android PDF & document workspace buil
 - **Unsupported Scripts:** Reported upfront with an actionable error identifying the unsupported script(s) and code points instead of silently dropping text or emitting replacement glyphs.
 - **Third-Party Font Licences & Attribution:** See [`THIRD_PARTY_LICENSES/FONTS_ATTRIBUTION.md`](THIRD_PARTY_LICENSES/FONTS_ATTRIBUTION.md) and [`THIRD_PARTY_LICENSES/SIL-OFL-1.1.txt`](THIRD_PARTY_LICENSES/SIL-OFL-1.1.txt).
 
-### PDF Reader & Viewer (Phase 3.2 Focal-Anchored Zoom + Phase 2.8.1 Preserved)
+### PDF Reader & Viewer (Phase 3.2.2.1 Crisp 100% Viewing & Live Page Tracking + Phase 3.2 Focal-Anchored Zoom)
+- **Crisp 100% Visible-First Rendering & Live Scroll Page Indicator:** Layout-aware preview sizing and pixel-density-driven visible tiling (`PdfViewportCalculator`) keep long 20–50+ page PDFs and tall webpage scans razor sharp at 100% zoom without requiring manual zoom-in, paired with a smooth auto-hiding floating Material 3 `"Page X / Y"` scroll indicator across Continuous Vertical, Continuous Horizontal, Two-Page Spread, and bottom-slider scrubbing.
 - **Mathematically Exact Focal-Point Pinch Zoom Across All 4 Layouts:** Unified pure-Kotlin coordinate engine (`PdfFocalZoomMath`) preserving the exact document/page point under the two-finger pinch midpoint in Single Page, Continuous Vertical, Two-Page Spread (per-page & gutter aware), and Continuous Horizontal layouts, synchronously driving LazyList primary scroll offsets in lockstep with scale and applying boundary clamping only after focal offset resolution.
 - **Owner-Guarded Preview Worker & Guaranteed Visible Page Rendering:** Single per-document coalescing render queue with atomic lock-synchronized worker lifecycle (`isPreviewWorkerRunning` + unique monotonic `activeWorkerGeneration` + `activeWorkerSessionId`), six-state preview cache protection, high-resolution vector tiling (`0.5x` – `8.0x`), isolated view-mode menus, geometry-accurate text selection with 4-edge auto-scroll, and compact in-reader search.
 
-### Document Tools & Full-Page Mixed-Content OCR (Phase 3.2.2)
-- **Colour-Aware Mixed-Content OCR, Automatic Script Detection & Orientation Correction:** Inspects every page for positioned embedded digital text, structural raster images (Image XObjects, nested Form XObjects, inline images), supplementary vector path & visual annotation signals, and colour-aware visual-ink regions (`OcrImagePreprocessor` + `PdfPageRegionAnalyzer`). Recovers coloured printed text (blue hyperlinks, purple headings, cyan links, tinted boxes, and light-on-dark headers) via bounded contrast-driven preprocessing passes, runs multi-region/column/tile script detection with sequential model batching (no 4-script truncation), corrects OSD-detected 90°/180°/270° image orientation with inverse coordinate remapping, preserves non-duplicate overprinted text via text-aware deduplication, orders multi-column text cleanly, and verifies searchable tokens per page.
-- **Pluggable Handwriting Recognition Abstraction:** Replaceable `HandwritingOcrProvider` contract with honest offline capability reporting (`UnavailableHandwritingOcrProvider` default in Phase 3.2.2; Tesseract is never misrepresented as a handwriting recognizer).
+### Document Tools & Full-Page Mixed-Content OCR (Phase 3.2.2.1)
+- **Source-Aware OCR Resolution, Strip Tiling & Canonical Rotated-PDF Transforms:** Eliminates full-page downscaling on tall image-only PDFs by preserving native scan resolution and slicing tall/large pages into bounded overlapping strips with text-aware deduplication for both Automatic Script Detection (OSD) and Manual OCR. Fixes Tesseract PSM pass lifecycle (`clear()` + PSM + `setImage` per pass), separates `/Rotate` metadata from sideways raster orientation (`PdfCanonicalPageGeometry` + `SearchablePdfTextLayerWriter`) so 0°/90°/180°/270° rotated PDFs and sideways scans embed invisible text cleanly without visual glitches or double rotation, and preserves Phase 3.2.2 colour-aware preprocessing for blue, purple, small, and light-on-dark printed text.
+- **Pluggable Handwriting Recognition Abstraction:** Replaceable `HandwritingOcrProvider` contract with honest offline capability reporting (`UnavailableHandwritingOcrProvider` default in Phase 3.2.2.1; Tesseract is never misrepresented as a handwriting recognizer).
 - **Central `ToolRegistry`:** 53 registered tool definitions — **16 `AVAILABLE`** tools and **37 `PLANNED`** tools (Office conversions, PDF/A, Scan to PDF, Edit, Security, AI, and Automation remain strictly `PLANNED`).
 - **Available Capabilities (16):** Inspect & Read PDF, Merge PDF, Split PDF, Remove Pages, Extract Pages, Organize PDF, Rotate PDF, Compress PDF, OCR PDF, JPG to PDF, PNG to PDF, PDF to JPG, PDF to PNG, PDF to TXT, TXT to PDF, and HTML to PDF.
 
@@ -72,7 +73,7 @@ app/src/main/java/com/example/foliodesk/
 gradle :app:testDebugUnitTest
 ```
 
-### Build Development Debug APK (default: `0.3.2.2-dev`, `versionCode = 11`)
+### Build Development Debug APK (default: `0.3.2.2.1-dev`, `versionCode = 12`)
 ```bash
 gradle assembleDebug
 ```

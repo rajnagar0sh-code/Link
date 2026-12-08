@@ -140,6 +140,8 @@ fun PdfViewerScreen(
     var showInfoDialog by remember { mutableStateOf(false) }
     var showJumpToPageDialog by remember { mutableStateOf(false) }
     var pendingSaveCopyDisplayName by remember { mutableStateOf<String?>(null) }
+    var isScrubbingPageSlider by remember { mutableStateOf(false) }
+    var scrubbedPageIndex by remember { mutableStateOf(0) }
 
     val activeReady = uiState as? PdfViewerUiState.Ready
     val titleText = activeReady?.document?.metadata?.fileName ?: "PDF Document"
@@ -343,6 +345,10 @@ fun PdfViewerScreen(
                         onPreviousPage = viewModel::previousPage,
                         onNextPage = viewModel::nextPage,
                         onJumpToPage = { pageIdx -> viewModel.goToPage(pageIdx) },
+                        onSliderDragStateChanged = { dragging, idx ->
+                            isScrubbingPageSlider = dragging
+                            scrubbedPageIndex = idx
+                        },
                         onOpenJumpDialog = { showJumpToPageDialog = true },
                         onZoomOut = viewModel::zoomOut,
                         onZoomReset = viewModel::resetZoom,
@@ -419,6 +425,8 @@ fun PdfViewerScreen(
                         onPreviewsCommitted = viewModel::onPreviewsCommittedInUi,
                         onTilesCommitted = viewModel::onTilesCommittedInUi,
                         onRetryPageRender = viewModel::retryPageRender,
+                        isExternalPageScrubbing = isScrubbingPageSlider,
+                        externalActivePageOverlayIndex = scrubbedPageIndex,
                         onCanvasRecomposedForTesting = onCanvasRecomposedForTesting
                     )
                 }
@@ -1112,6 +1120,7 @@ private fun ViewerControlDeck(
     onPreviousPage: () -> Unit,
     onNextPage: () -> Unit,
     onJumpToPage: (Int) -> Unit,
+    onSliderDragStateChanged: (isDragging: Boolean, pageIndex: Int) -> Unit = { _, _ -> },
     onOpenJumpDialog: () -> Unit,
     onZoomOut: () -> Unit,
     onZoomReset: () -> Unit,
@@ -1237,10 +1246,13 @@ private fun ViewerControlDeck(
                     onValueChange = { next ->
                         isDraggingSlider = true
                         sliderDragValue = next
+                        val target = next.roundToInt().coerceIn(0, (state.pageCount - 1).coerceAtLeast(0))
+                        onSliderDragStateChanged(true, target)
                     },
                     onValueChangeFinished = {
                         val target = sliderDragValue.roundToInt().coerceIn(0, state.pageCount - 1)
                         isDraggingSlider = false
+                        onSliderDragStateChanged(false, target)
                         onJumpToPage(target)
                     },
                     valueRange = 0f..(state.pageCount - 1).toFloat(),

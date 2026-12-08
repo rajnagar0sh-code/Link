@@ -455,12 +455,21 @@ object OcrImagePreprocessor {
                 appliedClockwiseRotationDegrees = 0
             )
         }
-        val matrix = Matrix().apply { postRotate(norm.toFloat()) }
-        val rotated = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+        val outW = if (norm == 90 || norm == 270) source.height else source.width
+        val outH = if (norm == 90 || norm == 270) source.width else source.height
+        val rotated = Bitmap.createBitmap(outW.coerceAtLeast(1), outH.coerceAtLeast(1), Bitmap.Config.ARGB_8888)
+        val matrix = Matrix().apply {
+            postTranslate(-source.width * 0.5f, -source.height * 0.5f)
+            postRotate(norm.toFloat())
+            postTranslate(outW * 0.5f, outH * 0.5f)
+        }
+        val canvas = android.graphics.Canvas(rotated)
+        canvas.drawColor(android.graphics.Color.WHITE)
+        canvas.drawBitmap(source, matrix, android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
         return PreparedOcrBitmap(
             variant = OcrPreprocessVariant.ORIGINAL,
             bitmap = rotated,
-            ownsBitmap = rotated !== source,
+            ownsBitmap = true,
             appliedClockwiseRotationDegrees = norm
         )
     }

@@ -105,8 +105,8 @@ class Phase28ReliabilityClosureRobolectricTest {
 
     @Test
     fun previewWorkerShutdownRaceNeverStrandsIncomingRequestsAndPreventsDuplicateWorkers() {
-        assertEquals("Phase 3.2.2", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.2.2-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("Phase 3.2.2.1", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.3.2.2.1-dev", BrandIdentity.VERSION_LABEL)
 
         val engine = ControllablePdfEngine(pageCount = 12, renderDelayMs = 15L)
         val container = WorkspaceContainer(context)

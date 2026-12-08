@@ -16,6 +16,7 @@ import com.example.foliodesk.core.shared.ocr.OcrAutoDetectionPipeline
 import com.example.foliodesk.core.shared.ocr.OcrBoundingBox
 import com.example.foliodesk.core.shared.ocr.OcrDetectedScript
 import com.example.foliodesk.core.shared.ocr.OcrDocumentInspection
+import com.example.foliodesk.core.shared.ocr.OcrFailureCategory
 import com.example.foliodesk.core.shared.ocr.OcrJobSummary
 import com.example.foliodesk.core.shared.ocr.OcrLanguageCatalog
 import com.example.foliodesk.core.shared.ocr.OcrLanguageMode
@@ -24,12 +25,15 @@ import com.example.foliodesk.core.shared.ocr.OcrModelDefinition
 import com.example.foliodesk.core.shared.ocr.OcrModelManager
 import com.example.foliodesk.core.shared.ocr.OcrPageContentClassification
 import com.example.foliodesk.core.shared.ocr.OcrPageDiagnostics
+import com.example.foliodesk.core.shared.ocr.OcrPageResolutionPlan
 import com.example.foliodesk.core.shared.ocr.OcrPageResult
 import com.example.foliodesk.core.shared.ocr.OcrProcessingEngine
 import com.example.foliodesk.core.shared.ocr.OcrProcessingRequest
 import com.example.foliodesk.core.shared.ocr.OcrProcessingResult
 import com.example.foliodesk.core.shared.ocr.OcrScriptDetectionRequest
+import com.example.foliodesk.core.shared.ocr.OcrSourceResolutionStrategy
 import com.example.foliodesk.core.shared.ocr.OcrTextWord
+import com.example.foliodesk.core.shared.ocr.PdfCanonicalPageGeometry
 import com.example.foliodesk.core.shared.ocr.UnavailableHandwritingOcrProvider
 import com.example.foliodesk.core.shared.processing.ExpectedOutputCheck
 import com.example.foliodesk.core.shared.processing.OperationSpecValidator
@@ -89,7 +93,8 @@ class OcrPdfOperation(
     private val textLayerWriter: SearchablePdfTextLayerWriter,
     private val logger: DiagnosticLogger,
     private val regionAnalyzer: PdfPageRegionAnalyzer = PdfPageRegionAnalyzer(),
-    private val handwritingProvider: HandwritingOcrProvider = UnavailableHandwritingOcrProvider()
+    private val handwritingProvider: HandwritingOcrProvider = UnavailableHandwritingOcrProvider(),
+    private val sourceExtractor: PdfOcrPageSourceExtractor = PdfOcrPageSourceExtractor(logger)
 ) : PdfOperation {
 
     override val toolId: String = Phase1ToolCatalog.TOOL_OCR_PDF
@@ -255,26 +260,34 @@ class OcrPdfOperation(
 
                 val pdfBoxRenderer = PDFRenderer(doc)
                 val tessdataParentPath = modelManager.getTessdataParentDirectoryPath()
+                val installedCodesSnapshot = modelManager.installedModelCodes()
 
-                // Phase 1: Full structural analysis of EVERY page (embedded text + embedded images +
-                // supplementary vector/annotation signals), with bounded visual-ink refinement when signalled.
+                // Phase 1: Full structural analysis + canonical geometry + source-aware resolution plan
+                // for EVERY page (preserving native scan detail and preventing 2000px full-page downscale).
                 val pageAnalyses = ArrayList<PdfPageOcrAnalysis>(pageCount)
+                val pageCanonicalGeometries = ArrayList<PdfCanonicalPageGeometry>(pageCount)
+                val pageRasterInspections = ArrayList<FullPageRasterInspection>(pageCount)
+                val pageResolutionPlans = ArrayList<OcrPageResolutionPlan>(pageCount)
                 val pagesNeedingOcr = mutableListOf<Int>()
                 val embeddedTextSample = StringBuilder()
 
                 for (pageIndex in 0 until pageCount) {
                     currentCoroutineContext().ensureActive()
+                    val pdPage = doc.getPage(pageIndex)
+                    val canonical = sourceExtractor.extractCanonicalGeometry(pdPage, pageIndex)
+                    pageCanonicalGeometries.add(canonical)
+
                     var analysis = regionAnalyzer.analyzePage(
                         document = doc,
                         pageIndex = pageIndex,
                         meaningfulTextCharThreshold = MIN_EMBEDDED_NON_WHITESPACE_CHARS
                     )
                     if (analysis.requiresVisualInkInspection && !spec.forceReOcrEmbeddedPages) {
-                        val inspectBitmap = renderPageForOcr(
+                        val inspectBitmap = sourceExtractor.renderFullPageForMixedContent(
                             inputFile = inputFile,
                             pdfBoxRenderer = pdfBoxRenderer,
-                            page = doc.getPage(pageIndex),
                             pageIndex = pageIndex,
+                            canonical = canonical,
                             targetDpi = minOf(spec.targetDpi, 160)
                         )
                         if (inspectBitmap != null) {
@@ -288,6 +301,20 @@ class OcrPdfOperation(
                         }
                     }
                     pageAnalyses.add(analysis)
+
+                    val rasterInspection = sourceExtractor.inspectFullPageRasterScan(
+                        page = pdPage,
+                        canonical = canonical,
+                        hasMeaningfulEmbeddedText = analysis.hasMeaningfulEmbeddedText && !spec.forceReOcrEmbeddedPages
+                    )
+                    pageRasterInspections.add(rasterInspection)
+                    val resPlan = sourceExtractor.planForPage(
+                        canonical = canonical,
+                        inspection = rasterInspection,
+                        requestedTargetDpi = spec.targetDpi
+                    )
+                    pageResolutionPlans.add(resPlan)
+
                     if (analysis.embeddedFullText.isNotBlank() && embeddedTextSample.length < 4000) {
                         embeddedTextSample.append(analysis.embeddedFullText).append('\n')
                     }
@@ -320,7 +347,7 @@ class OcrPdfOperation(
                     lockedModelCodes.add(OcrLanguageCatalog.OSD_MODEL.code)
                     modelManager.markModelsInUse(request.requestId, lockedModelCodes)
 
-                    val installedCodes = modelManager.installedModelCodes()
+                    val installedCodes = installedCodesSnapshot
                     val docEmbeddedScripts = if (embeddedTextSample.isNotBlank()) {
                         OcrAutoDetectionPipeline.detectScriptsFromUnicodeText(
                             text = embeddedTextSample.toString(),
@@ -331,6 +358,7 @@ class OcrPdfOperation(
                     }
 
                     val perPageDetected = LinkedHashMap<Int, List<OcrDetectedScript>>()
+                    var fatalOsdEngineError: String? = null
 
                     pagesNeedingOcr.forEachIndexed { idx, pageIndex ->
                         currentCoroutineContext().ensureActive()
@@ -345,6 +373,9 @@ class OcrPdfOperation(
                         )
 
                         val analysis = pageAnalyses[pageIndex]
+                        val canonical = pageCanonicalGeometries[pageIndex]
+                        val rasterInspection = pageRasterInspections[pageIndex]
+                        val resPlan = pageResolutionPlans[pageIndex]
                         val pageEmbeddedScripts = if (analysis.hasMeaningfulEmbeddedText) {
                             OcrAutoDetectionPipeline.detectScriptsFromUnicodeText(
                                 text = analysis.embeddedFullText,
@@ -354,27 +385,27 @@ class OcrPdfOperation(
                             emptyList()
                         }
 
-                        val pageBitmap = renderPageForOcr(
-                            inputFile = inputFile,
-                            pdfBoxRenderer = pdfBoxRenderer,
-                            page = doc.getPage(pageIndex),
-                            pageIndex = pageIndex,
-                            targetDpi = minOf(spec.targetDpi, 180)
-                        ) ?: return@withContext RawOperationOutput.Failed(
-                            ProcessingError.ExecutionFailure(
-                                "Failed to render page ${pageIndex + 1} for script detection."
-                            )
-                        )
-
                         val detectedFromImage = mutableListOf<OcrDetectedScript>()
                         var regionUncertaintyReason: String? = null
-                        try {
-                            val runRegionDetection = analysis.classification == OcrPageContentClassification.MIXED_CONTENT &&
-                                !spec.forceReOcrEmbeddedPages &&
-                                !analysis.requiresFullPageFallback &&
-                                analysis.candidateImageRegions.isNotEmpty()
 
-                            if (runRegionDetection) {
+                        val runRegionDetection = analysis.classification == OcrPageContentClassification.MIXED_CONTENT &&
+                            !spec.forceReOcrEmbeddedPages &&
+                            !analysis.requiresFullPageFallback &&
+                            analysis.candidateImageRegions.isNotEmpty()
+
+                        if (runRegionDetection) {
+                            val pageBitmap = sourceExtractor.renderFullPageForMixedContent(
+                                inputFile = inputFile,
+                                pdfBoxRenderer = pdfBoxRenderer,
+                                pageIndex = pageIndex,
+                                canonical = canonical,
+                                targetDpi = minOf(spec.targetDpi, 180)
+                            ) ?: return@withContext RawOperationOutput.Failed(
+                                ProcessingError.ExecutionFailure(
+                                    "Failed to render page ${pageIndex + 1} for script detection."
+                                )
+                            )
+                            try {
                                 for (region in analysis.candidateImageRegions) {
                                     currentCoroutineContext().ensureActive()
                                     val cropInfo = cropBitmapRegion(pageBitmap, region.boundingBox) ?: continue
@@ -390,6 +421,11 @@ class OcrPdfOperation(
                                                 installedModelCodes = installedCodes
                                             )
                                         )
+                                        if (det.failureCategory == OcrFailureCategory.JNI_UNAVAILABLE ||
+                                            det.failureCategory == OcrFailureCategory.MODEL_CORRUPTED
+                                        ) {
+                                            fatalOsdEngineError = det.uncertaintyReason
+                                        }
                                         detectedFromImage.addAll(det.detectedScripts)
                                         val recommendedRot = resolveRecommendedRotation(det)
                                         if (recommendedRot != 0) {
@@ -404,26 +440,89 @@ class OcrPdfOperation(
                                         }
                                     }
                                 }
-                            } else {
-                                val det = ocrEngine.detectPageScripts(
-                                    OcrScriptDetectionRequest(
-                                        pageIndex = pageIndex,
-                                        tessdataParentPath = tessdataParentPath,
-                                        imageHandle = AndroidBitmapOcrImageHandle(pageBitmap),
-                                        installedModelCodes = installedCodes
-                                    )
-                                )
-                                detectedFromImage.addAll(det.detectedScripts)
-                                val recommendedRot = resolveRecommendedRotation(det)
-                                if (recommendedRot != 0) {
-                                    perPageOrientationRotation[pageIndex] = recommendedRot
+                            } finally {
+                                if (!pageBitmap.isRecycled) {
+                                    pageBitmap.recycle()
                                 }
-                                regionUncertaintyReason = det.uncertaintyReason
                             }
-                        } finally {
-                            if (!pageBitmap.isRecycled) {
-                                pageBitmap.recycle()
+                        } else {
+                            // Source-aware OSD: feed crisp full-source-detail strips (never crushed to 67 DPI!)
+                            val directFullBmp = if (resPlan.strategy == OcrSourceResolutionStrategy.DIRECT_FULL_PAGE_IMAGE ||
+                                resPlan.strategy == OcrSourceResolutionStrategy.STRIP_TILED_DIRECT_IMAGE
+                            ) {
+                                sourceExtractor.extractDirectFullPageBitmap(doc.getPage(pageIndex), rasterInspection)
+                            } else {
+                                null
                             }
+
+                            try {
+                                var bestOrientationDeg = 0
+                                var bestOrientationConf = 0f
+                                val osdStrips = selectOsdStrips(resPlan)
+                                for (strip in osdStrips) {
+                                    currentCoroutineContext().ensureActive()
+                                    val stripBitmap = if (directFullBmp != null) {
+                                        sourceExtractor.sliceStripFromBitmap(directFullBmp, strip)
+                                    } else {
+                                        sourceExtractor.renderStripFromPdf(
+                                            inputFile = inputFile,
+                                            pdfBoxRenderer = pdfBoxRenderer,
+                                            pageIndex = pageIndex,
+                                            canonical = canonical,
+                                            plan = resPlan,
+                                            strip = strip
+                                        )
+                                    } ?: continue
+                                    val ownsStrip = stripBitmap !== directFullBmp
+                                    try {
+                                        val det = ocrEngine.detectPageScripts(
+                                            OcrScriptDetectionRequest(
+                                                pageIndex = pageIndex,
+                                                tessdataParentPath = tessdataParentPath,
+                                                imageHandle = AndroidBitmapOcrImageHandle(stripBitmap),
+                                                installedModelCodes = installedCodes
+                                            )
+                                        )
+                                        if (det.failureCategory == OcrFailureCategory.JNI_UNAVAILABLE ||
+                                            det.failureCategory == OcrFailureCategory.MODEL_CORRUPTED
+                                        ) {
+                                            fatalOsdEngineError = det.uncertaintyReason
+                                        }
+                                        detectedFromImage.addAll(det.detectedScripts)
+                                        val recommendedRot = resolveRecommendedRotation(det)
+                                        if (recommendedRot != 0 && det.orientationConfidence >= bestOrientationConf) {
+                                            bestOrientationDeg = recommendedRot
+                                            bestOrientationConf = det.orientationConfidence
+                                        }
+                                        if (det.detectedScripts.isEmpty() && regionUncertaintyReason == null) {
+                                            regionUncertaintyReason = det.uncertaintyReason
+                                        }
+                                        // Stop scanning extra OSD strips once a confident script detection is obtained
+                                        if (det.hasConfidentDetection) {
+                                            break
+                                        }
+                                    } finally {
+                                        if (ownsStrip && !stripBitmap.isRecycled) {
+                                            stripBitmap.recycle()
+                                        }
+                                    }
+                                }
+                                if (bestOrientationDeg != 0) {
+                                    perPageOrientationRotation[pageIndex] = bestOrientationDeg
+                                }
+                            } finally {
+                                if (directFullBmp != null && !directFullBmp.isRecycled) {
+                                    directFullBmp.recycle()
+                                }
+                            }
+                        }
+
+                        if (fatalOsdEngineError != null) {
+                            return@withContext RawOperationOutput.Failed(
+                                ProcessingError.ExecutionFailure(
+                                    fatalOsdEngineError ?: "Tesseract native engine failed during automatic script detection."
+                                )
+                            )
                         }
 
                         val combinedForPage = (detectedFromImage + pageEmbeddedScripts)
@@ -536,6 +635,9 @@ class OcrPdfOperation(
                     currentCoroutineContext().ensureActive()
 
                     val analysis = pageAnalyses[pageIndex]
+                    val canonical = pageCanonicalGeometries[pageIndex]
+                    val rasterInspection = pageRasterInspections[pageIndex]
+                    val resPlan = pageResolutionPlans[pageIndex]
                     val pageProgress = recognitionProgressStart +
                         (pageIndex.toFloat() / pageCount.toFloat()) * recognitionProgressSpan
 
@@ -553,7 +655,8 @@ class OcrPdfOperation(
                             OcrPageDiagnostics(
                                 pageIndex = pageIndex,
                                 requiredOcr = false,
-                                isBlankPage = false
+                                isBlankPage = false,
+                                pdfPageRotationDegrees = canonical.normalizedRotation
                             )
                         )
                         continue
@@ -579,34 +682,44 @@ class OcrPdfOperation(
                         )
                     )
 
-                    val pageBitmap = renderPageForOcr(
-                        inputFile = inputFile,
-                        pdfBoxRenderer = pdfBoxRenderer,
-                        page = doc.getPage(pageIndex),
-                        pageIndex = pageIndex,
-                        targetDpi = spec.targetDpi
-                    ) ?: return@withContext RawOperationOutput.Failed(
-                        ProcessingError.ExecutionFailure(
-                            "Failed to render page ${pageIndex + 1} for OCR recognition."
-                        )
-                    )
-
                     val rawRecognizedWords = mutableListOf<OcrTextWord>()
                     val pageResultConfidences = mutableListOf<Float>()
+                    val pagePsmModes = mutableListOf<Int>()
+                    val pagePassWordCounts = mutableListOf<Int>()
+                    val pagePassMeanConfs = mutableListOf<Float?>()
+                    var pageInitSucceeded: Boolean? = null
                     var pageFailureReason: String? = null
+                    var pageFailureCategory = OcrFailureCategory.NONE
                     var pageCandidateRegionsDetected = 0
                     var pageCandidateRegionsRejected = 0
                     var pageRegionsOcrProcessed = 0
                     var pageVariantsAttempted = 0
                     var pageHasVisibleTextContent = false
                     var pageAppliedRotationDeg = perPageOrientationRotation[pageIndex] ?: 0
+                    var pageInputWidthPx = resPlan.fullTargetWidthPx
+                    var pageInputHeightPx = resPlan.fullTargetHeightPx
+                    var pageStripCount = resPlan.strips.size
 
-                    try {
-                        val useTightRegions = isMixedRegionPage &&
-                            !analysis.requiresFullPageFallback &&
-                            analysis.candidateImageRegions.isNotEmpty()
+                    val useTightRegions = isMixedRegionPage &&
+                        !analysis.requiresFullPageFallback &&
+                        analysis.candidateImageRegions.isNotEmpty()
 
-                        if (useTightRegions) {
+                    if (useTightRegions) {
+                        val pageBitmap = sourceExtractor.renderFullPageForMixedContent(
+                            inputFile = inputFile,
+                            pdfBoxRenderer = pdfBoxRenderer,
+                            pageIndex = pageIndex,
+                            canonical = canonical,
+                            targetDpi = spec.targetDpi
+                        ) ?: return@withContext RawOperationOutput.Failed(
+                            ProcessingError.ExecutionFailure(
+                                "Failed to render page ${pageIndex + 1} for OCR recognition."
+                            )
+                        )
+                        pageInputWidthPx = pageBitmap.width
+                        pageInputHeightPx = pageBitmap.height
+                        pageStripCount = 1
+                        try {
                             pageCandidateRegionsDetected = analysis.candidateImageRegions.size
                             totalCandidateRegionsDetected += pageCandidateRegionsDetected
                             for (region in analysis.candidateImageRegions) {
@@ -642,11 +755,19 @@ class OcrPdfOperation(
                                     ) {
                                         is OcrProcessingResult.Failure -> {
                                             pageFailureReason = regionRes.reason
+                                            pageFailureCategory = regionRes.failureCategory
+                                            pageInitSucceeded = false
                                             break
                                         }
                                         is OcrProcessingResult.Success -> {
                                             pageVariantsAttempted += regionRes.pageResult.variantsAttempted
                                             totalRecognitionVariantsAttempted += regionRes.pageResult.variantsAttempted
+                                            pagePsmModes.addAll(regionRes.pageResult.psmModesAttempted)
+                                            pagePassWordCounts.addAll(regionRes.pageResult.perPassWordCounts)
+                                            pagePassMeanConfs.addAll(regionRes.pageResult.perPassMeanConfidences)
+                                            if (regionRes.pageResult.tesseractInitSucceeded != null) {
+                                                pageInitSucceeded = regionRes.pageResult.tesseractInitSucceeded
+                                            }
                                             val remapped = OcrMixedContentMerger.remapRegionWordsToPage(
                                                 regionWords = regionRes.pageResult.words,
                                                 regionBox = cropInfo.paddedNormalizedBox
@@ -673,48 +794,132 @@ class OcrPdfOperation(
                                     }
                                 }
                             }
+                        } finally {
+                            if (!pageBitmap.isRecycled) {
+                                pageBitmap.recycle()
+                            }
+                        }
+                    } else {
+                        // Source-aware full-page / bounded overlapping strip OCR
+                        pageCandidateRegionsDetected = max(1, analysis.candidateImageRegions.size)
+                        totalCandidateRegionsDetected += pageCandidateRegionsDetected
+
+                        val directFullBmp = if (resPlan.strategy == OcrSourceResolutionStrategy.DIRECT_FULL_PAGE_IMAGE ||
+                            resPlan.strategy == OcrSourceResolutionStrategy.STRIP_TILED_DIRECT_IMAGE
+                        ) {
+                            sourceExtractor.extractDirectFullPageBitmap(doc.getPage(pageIndex), rasterInspection)
                         } else {
-                            // Full-page OCR (for scanned pages, force re-OCR, or mixed-content fallback)
-                            pageCandidateRegionsDetected = max(1, analysis.candidateImageRegions.size)
-                            totalCandidateRegionsDetected += pageCandidateRegionsDetected
-                            pageHasVisibleTextContent = regionAnalyzer.hasLikelyTextContent(pageBitmap)
-                            pageRegionsOcrProcessed++
-                            regionsOcrProcessed++
-                            when (
-                                val fullRes = recognizePageWithModels(
-                                    pageIndex = pageIndex,
-                                    models = modelsForPage,
-                                    tessdataParentPath = tessdataParentPath,
-                                    bitmap = pageBitmap,
-                                    appliedClockwiseRotationDegrees = pageAppliedRotationDeg
-                                )
-                            ) {
-                                is OcrProcessingResult.Failure -> {
-                                    pageFailureReason = fullRes.reason
+                            null
+                        }
+
+                        if (directFullBmp != null) {
+                            pageInputWidthPx = directFullBmp.width
+                            pageInputHeightPx = directFullBmp.height
+                        }
+
+                        val stripWordLists = mutableListOf<List<OcrTextWord>>()
+                        try {
+                            for (strip in resPlan.strips) {
+                                currentCoroutineContext().ensureActive()
+                                val stripBitmap = if (directFullBmp != null) {
+                                    sourceExtractor.sliceStripFromBitmap(directFullBmp, strip)
+                                } else {
+                                    sourceExtractor.renderStripFromPdf(
+                                        inputFile = inputFile,
+                                        pdfBoxRenderer = pdfBoxRenderer,
+                                        pageIndex = pageIndex,
+                                        canonical = canonical,
+                                        plan = resPlan,
+                                        strip = strip
+                                    )
+                                } ?: run {
+                                    pageFailureReason = "Failed to render strip ${strip.stripIndex + 1} on page ${pageIndex + 1} for OCR."
+                                    pageFailureCategory = OcrFailureCategory.RENDER_FAILED
+                                    break
                                 }
-                                is OcrProcessingResult.Success -> {
-                                    pageVariantsAttempted += fullRes.pageResult.variantsAttempted
-                                    totalRecognitionVariantsAttempted += fullRes.pageResult.variantsAttempted
-                                    if (fullRes.pageResult.words.isNotEmpty()) {
-                                        rawRecognizedWords.addAll(fullRes.pageResult.words)
-                                        fullRes.pageResult.averageConfidence?.let { pageResultConfidences.add(it) }
-                                    } else {
-                                        val hwWords = tryHandwritingFallback(
+
+                                val ownsStrip = stripBitmap !== directFullBmp
+                                try {
+                                    if (regionAnalyzer.hasLikelyTextContent(stripBitmap)) {
+                                        pageHasVisibleTextContent = true
+                                    }
+                                    pageRegionsOcrProcessed++
+                                    regionsOcrProcessed++
+
+                                    when (
+                                        val stripRes = recognizePageWithModels(
                                             pageIndex = pageIndex,
-                                            bitmap = pageBitmap,
-                                            regionBox = OcrBoundingBox(0f, 0f, 1f, 1f),
-                                            preferredLanguages = modelsForPage.map { it.code }
+                                            models = modelsForPage,
+                                            tessdataParentPath = tessdataParentPath,
+                                            bitmap = stripBitmap,
+                                            appliedClockwiseRotationDegrees = pageAppliedRotationDeg
                                         )
-                                        if (hwWords.isNotEmpty()) {
-                                            rawRecognizedWords.addAll(hwWords)
+                                    ) {
+                                        is OcrProcessingResult.Failure -> {
+                                            pageFailureReason = stripRes.reason
+                                            pageFailureCategory = stripRes.failureCategory
+                                            pageInitSucceeded = false
+                                            break
                                         }
+                                        is OcrProcessingResult.Success -> {
+                                            pageVariantsAttempted += stripRes.pageResult.variantsAttempted
+                                            totalRecognitionVariantsAttempted += stripRes.pageResult.variantsAttempted
+                                            pagePsmModes.addAll(stripRes.pageResult.psmModesAttempted)
+                                            pagePassWordCounts.addAll(stripRes.pageResult.perPassWordCounts)
+                                            pagePassMeanConfs.addAll(stripRes.pageResult.perPassMeanConfidences)
+                                            if (stripRes.pageResult.tesseractInitSucceeded != null) {
+                                                pageInitSucceeded = stripRes.pageResult.tesseractInitSucceeded
+                                            }
+                                            val remappedStripWords = if (resPlan.isStripTiled) {
+                                                OcrMixedContentMerger.remapRegionWordsToPage(
+                                                    regionWords = stripRes.pageResult.words,
+                                                    regionBox = strip.normalizedBox
+                                                )
+                                            } else {
+                                                stripRes.pageResult.words
+                                            }
+                                            if (remappedStripWords.isNotEmpty()) {
+                                                stripWordLists.add(remappedStripWords)
+                                                stripRes.pageResult.averageConfidence?.let { pageResultConfidences.add(it) }
+                                            } else {
+                                                val hwWords = tryHandwritingFallback(
+                                                    pageIndex = pageIndex,
+                                                    bitmap = stripBitmap,
+                                                    regionBox = strip.normalizedBox,
+                                                    preferredLanguages = modelsForPage.map { it.code }
+                                                )
+                                                if (hwWords.isNotEmpty()) {
+                                                    stripWordLists.add(hwWords)
+                                                }
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    if (ownsStrip && !stripBitmap.isRecycled) {
+                                        stripBitmap.recycle()
                                     }
                                 }
                             }
+                        } finally {
+                            if (directFullBmp != null && !directFullBmp.isRecycled) {
+                                directFullBmp.recycle()
+                            }
                         }
-                    } finally {
-                        if (!pageBitmap.isRecycled) {
-                            pageBitmap.recycle()
+
+                        if (pageFailureReason == null && stripWordLists.isNotEmpty()) {
+                            if (stripWordLists.size > 1) {
+                                val mergedStrips = OcrAutoDetectionPipeline.deduplicateAndMergeWords(
+                                    pageIndex = pageIndex,
+                                    passWordLists = stripWordLists,
+                                    detectedScripts = allDetectedScripts.distinctBy { it.scriptName },
+                                    appliedModelCodes = modelsForPage.map { it.code },
+                                    mergeVariantPasses = true,
+                                    variantsAttempted = pageVariantsAttempted.coerceAtLeast(1)
+                                )
+                                rawRecognizedWords.addAll(mergedStrips.words)
+                            } else {
+                                rawRecognizedWords.addAll(stripWordLists.first())
+                            }
                         }
                     }
 
@@ -760,6 +965,7 @@ class OcrPdfOperation(
                         if (!isMixedRegionPage) {
                             if (pageHasVisibleTextContent) {
                                 pageHadZeroWordsDespiteContent = true
+                                pageFailureCategory = OcrFailureCategory.ZERO_WORDS_RECOGNIZED
                                 zeroWordOcrPages.add(pageIndex)
                             } else {
                                 pageIsBlank = true
@@ -768,6 +974,7 @@ class OcrPdfOperation(
                         } else if (pageRegionsOcrProcessed > 0 && rawRecognizedWords.isEmpty()) {
                             // Mixed page had text-bearing image regions processed by OCR, yet OCR returned 0 words
                             pageHadZeroWordsDespiteContent = true
+                            pageFailureCategory = OcrFailureCategory.ZERO_WORDS_RECOGNIZED
                             zeroWordOcrPages.add(pageIndex)
                         }
                     } else {
@@ -795,7 +1002,12 @@ class OcrPdfOperation(
                             averageConfidence = pageAvgConf,
                             detectedScripts = allDetectedScripts.distinctBy { it.scriptName },
                             appliedModelCodes = modelsForPage.map { it.code },
-                            variantsAttempted = pageVariantsAttempted.coerceAtLeast(1)
+                            variantsAttempted = pageVariantsAttempted.coerceAtLeast(1),
+                            appliedOrientationCorrectionDegrees = pageAppliedRotationDeg,
+                            psmModesAttempted = pagePsmModes.distinct(),
+                            perPassWordCounts = pagePassWordCounts,
+                            perPassMeanConfidences = pagePassMeanConfs,
+                            tesseractInitSucceeded = pageInitSucceeded
                         )
                         embeddedOnPage = textLayerWriter.embedInvisibleTextLayer(
                             document = doc,
@@ -819,6 +1031,14 @@ class OcrPdfOperation(
                         }
                     }
 
+                    logger.info(
+                        "OcrPdfOperation",
+                        "Page ${pageIndex + 1}/$pageCount: strategy=${resPlan.strategy} input=${pageInputWidthPx}x${pageInputHeightPx} " +
+                            "dpi=${resPlan.effectiveDpi.roundToInt()} strips=$pageStripCount pdfRot=${canonical.normalizedRotation} " +
+                            "osdRot=$pageAppliedRotationDeg models=${modelsForPage.map { it.code }} " +
+                            "words=${rawRecognizedWords.size} embedded=$embeddedOnPage conf=${pageAvgConf?.roundToInt()}"
+                    )
+
                     perPageDiagnostics.add(
                         OcrPageDiagnostics(
                             pageIndex = pageIndex,
@@ -834,7 +1054,19 @@ class OcrPdfOperation(
                             averageConfidence = pageAvgConf,
                             appliedOrientationCorrectionDegrees = pageAppliedRotationDeg,
                             hadZeroWordsDespiteVisibleContent = pageHadZeroWordsDespiteContent,
-                            lowConfidenceWarning = pageLowConfWarning
+                            lowConfidenceWarning = pageLowConfWarning,
+                            pdfPageRotationDegrees = canonical.normalizedRotation,
+                            sourceResolutionStrategy = resPlan.strategy,
+                            effectiveRenderDpi = resPlan.effectiveDpi,
+                            inputImageWidthPx = pageInputWidthPx,
+                            inputImageHeightPx = pageInputHeightPx,
+                            stripCount = pageStripCount,
+                            resolvedModelCodes = modelsForPage.map { it.code },
+                            psmModesAttempted = pagePsmModes.distinct(),
+                            perPassWordCounts = pagePassWordCounts,
+                            perPassMeanConfidences = pagePassMeanConfs,
+                            tesseractInitSucceeded = pageInitSucceeded,
+                            failureCategory = pageFailureCategory
                         )
                     )
                 }
@@ -908,7 +1140,10 @@ class OcrPdfOperation(
                     zeroWordOcrPages = zeroWordOcrPages,
                     lowConfidencePages = lowConfidencePages,
                     wordsEmbeddedCount = totalRecognizedWords,
-                    perPageDiagnostics = perPageDiagnostics
+                    perPageDiagnostics = perPageDiagnostics,
+                    selectedLanguageCodes = spec.manualLanguageCodes,
+                    installedModelCodes = installedCodesSnapshot,
+                    tessdataDirectoryPath = tessdataParentPath
                 )
 
                 val requireSearchableText = totalRecognizedWords > 0 || embeddedPreservedPages > 0
@@ -1083,6 +1318,10 @@ class OcrPdfOperation(
             val handle = AndroidBitmapOcrImageHandle(rotatedPrepared.bitmap)
             val passWordLists = mutableListOf<List<OcrTextWord>>()
             val collectedScripts = mutableListOf<OcrDetectedScript>()
+            val collectedPsms = mutableListOf<Int>()
+            val collectedPassWordCounts = mutableListOf<Int>()
+            val collectedPassConfs = mutableListOf<Float?>()
+            var initSucceeded: Boolean? = null
             var totalVariants = 0
 
             for (batch in batches) {
@@ -1101,6 +1340,12 @@ class OcrPdfOperation(
                     is OcrProcessingResult.Success -> {
                         totalVariants += res.pageResult.variantsAttempted
                         collectedScripts.addAll(res.pageResult.detectedScripts)
+                        collectedPsms.addAll(res.pageResult.psmModesAttempted)
+                        collectedPassWordCounts.addAll(res.pageResult.perPassWordCounts)
+                        collectedPassConfs.addAll(res.pageResult.perPassMeanConfidences)
+                        if (res.pageResult.tesseractInitSucceeded != null) {
+                            initSucceeded = res.pageResult.tesseractInitSucceeded
+                        }
                         val wordsInOriginalOrientation = if (normRot != 0) {
                             OcrAutoDetectionPipeline.remapWordsFromRotatedImage(
                                 words = res.pageResult.words,
@@ -1121,11 +1366,23 @@ class OcrPdfOperation(
                 appliedModelCodes = models.map { it.code },
                 mergeVariantPasses = batches.size > 1,
                 variantsAttempted = totalVariants.coerceAtLeast(1)
+            ).copy(
+                appliedOrientationCorrectionDegrees = normRot,
+                psmModesAttempted = collectedPsms.distinct(),
+                perPassWordCounts = collectedPassWordCounts,
+                perPassMeanConfidences = collectedPassConfs,
+                tesseractInitSucceeded = initSucceeded
             )
             OcrProcessingResult.Success(deduped)
         } finally {
             rotatedPrepared.recycleIfOwned()
         }
+    }
+
+    private fun selectOsdStrips(plan: OcrPageResolutionPlan): List<com.example.foliodesk.core.shared.ocr.OcrStripTileSpec> {
+        if (plan.strips.size <= 2) return plan.strips
+        val midIdx = plan.strips.size / 2
+        return listOf(plan.strips.first(), plan.strips[midIdx])
     }
 
     private fun buildFallbackSpec(
@@ -1148,51 +1405,6 @@ class OcrPdfOperation(
         )
     }
 
-    private fun renderPageForOcr(
-        inputFile: File,
-        pdfBoxRenderer: PDFRenderer,
-        page: com.tom_roush.pdfbox.pdmodel.PDPage,
-        pageIndex: Int,
-        targetDpi: Int
-    ): Bitmap? {
-        val box = page.cropBox ?: page.mediaBox
-        val rot = AndroidPdfFileIo.normalizeRotation(page.rotation)
-        val visualW = if (rot == 90 || rot == 270) box.height else box.width
-        val visualH = if (rot == 90 || rot == 270) box.width else box.height
-        val scaleForDpi = (targetDpi.toFloat() / 72f).coerceIn(1.25f, 4.0f)
-        val longestSideAtDpi = max(visualW, visualH) * scaleForDpi
-        val boundedScale = if (longestSideAtDpi > MAX_OCR_DIMENSION_PX) {
-            scaleForDpi * (MAX_OCR_DIMENSION_PX / longestSideAtDpi)
-        } else {
-            scaleForDpi
-        }
-
-        val nativeBitmap = runCatching {
-            ParcelFileDescriptor.open(inputFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
-                PdfRenderer(pfd).use { renderer ->
-                    if (pageIndex !in 0 until renderer.pageCount) return@runCatching null
-                    renderer.openPage(pageIndex).use { rPage ->
-                        val targetW = (rPage.width * boundedScale).roundToInt().coerceIn(320, MAX_OCR_DIMENSION_PX)
-                        val targetH = (rPage.height * boundedScale).roundToInt().coerceIn(320, MAX_OCR_DIMENSION_PX)
-                        val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-                        Canvas(bmp).drawColor(Color.WHITE)
-                        rPage.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        bmp
-                    }
-                }
-            }
-        }.getOrNull()
-
-        if (nativeBitmap != null) return nativeBitmap
-
-        return runCatching {
-            val effectiveDpi = (boundedScale * 72f).coerceIn(96f, 260f)
-            pdfBoxRenderer.renderImageWithDPI(pageIndex, effectiveDpi, ImageType.ARGB)
-        }.onFailure { t ->
-            logger.warn("OcrPdfOperation", "Page render fallback failed on page ${pageIndex + 1}: ${t::class.simpleName}")
-        }.getOrNull()
-    }
-
     private fun extractVerificationToken(text: String): String? {
         return text
             .split(Regex("\\s+"))
@@ -1203,7 +1415,6 @@ class OcrPdfOperation(
     companion object {
         const val MIN_EMBEDDED_NON_WHITESPACE_CHARS = 12
         const val LOW_CONFIDENCE_WARNING_THRESHOLD = 55f
-        private const val MAX_OCR_DIMENSION_PX = 2000
 
         fun hasMeaningfulEmbeddedText(rawText: String): Boolean {
             val nonWhitespaceCount = rawText.count { !it.isWhitespace() && !it.isISOControl() }

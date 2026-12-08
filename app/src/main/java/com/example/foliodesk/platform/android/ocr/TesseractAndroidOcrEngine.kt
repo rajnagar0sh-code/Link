@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import com.example.foliodesk.core.shared.ocr.OcrAutoDetectionPipeline
 import com.example.foliodesk.core.shared.ocr.OcrBoundingBox
 import com.example.foliodesk.core.shared.ocr.OcrDetectedScript
+import com.example.foliodesk.core.shared.ocr.OcrFailureCategory
 import com.example.foliodesk.core.shared.ocr.OcrLanguageCatalog
 import com.example.foliodesk.core.shared.ocr.OcrPageImageHandle
 import com.example.foliodesk.core.shared.ocr.OcrPageResult
@@ -80,12 +81,24 @@ class TesseractAndroidOcrEngine(
 
                 val tessdataDir = File(request.tessdataParentPath, "tessdata")
                 val osdFile = File(tessdataDir, OcrLanguageCatalog.OSD_MODEL.relativePathInTessdata)
-                if (!osdFile.exists() || osdFile.length() <= 0L) {
+                if (!osdFile.exists() || !osdFile.isFile) {
                     return@withContext OcrPageScriptDetection(
                         pageIndex = request.pageIndex,
                         detectedScripts = emptyList(),
                         isUncertain = true,
-                        uncertaintyReason = "Automatic script detection pack is not installed."
+                        uncertaintyReason = "Automatic script detection pack (osd.traineddata) is not installed.",
+                        failureCategory = OcrFailureCategory.OSD_MISSING,
+                        osdInitSucceeded = false
+                    )
+                }
+                if (!osdFile.canRead() || osdFile.length() <= 0L) {
+                    return@withContext OcrPageScriptDetection(
+                        pageIndex = request.pageIndex,
+                        detectedScripts = emptyList(),
+                        isUncertain = true,
+                        uncertaintyReason = "Automatic script detection pack (osd.traineddata) is unreadable or corrupted. Re-download to repair.",
+                        failureCategory = OcrFailureCategory.MODEL_CORRUPTED,
+                        osdInitSucceeded = false
                     )
                 }
 
@@ -100,6 +113,8 @@ class TesseractAndroidOcrEngine(
                 var detectedRotate = 0
                 var detectedOrientationConf = 0f
                 var hadUncertainSubregion = false
+                var osdInitOk: Boolean? = null
+                var primaryRawOsd: String? = null
 
                 try {
                     val colorProfile = OcrImagePreprocessor.analyzeColorProfile(argbBitmap)
@@ -109,14 +124,25 @@ class TesseractAndroidOcrEngine(
                     var tess: TessBaseAPI? = null
                     try {
                         tess = TessBaseAPI()
-                        if (tess.init(request.tessdataParentPath, OcrLanguageCatalog.OSD_MODEL.tesseractInitCode)) {
-                            tess.pageSegMode = TessBaseAPI.PageSegMode.PSM_OSD_ONLY
+                        val initOk = tess.init(request.tessdataParentPath, OcrLanguageCatalog.OSD_MODEL.tesseractInitCode)
+                        osdInitOk = initOk
+                        if (!initOk) {
+                            logger.warn(
+                                "TesseractOcrEngine",
+                                "OSD TessBaseAPI.init failed on page ${request.pageIndex + 1} (dir=${tessdataDir.absolutePath}, size=${osdFile.length()})"
+                            )
+                        } else {
                             for ((label, regionBmp, _) in regions) {
                                 currentCoroutineContext().ensureActive()
                                 val osdRaw = runCatching {
+                                    tess.clear()
+                                    tess.pageSegMode = TessBaseAPI.PageSegMode.PSM_OSD_ONLY
                                     tess.setImage(regionBmp)
                                     extractOsdOutput(tess)
                                 }.getOrDefault("")
+                                if (label == "page" && osdRaw.isNotBlank()) {
+                                    primaryRawOsd = osdRaw
+                                }
                                 val detailed = OcrAutoDetectionPipeline.parseTesseractOsdDetailed(
                                     osdText = osdRaw,
                                     regionLabel = label
@@ -150,8 +176,13 @@ class TesseractAndroidOcrEngine(
                                     upscaleSmallText = colorProfile.isSmallOrTightRegion
                                 )
                                 try {
+                                    tess.clear()
+                                    tess.pageSegMode = TessBaseAPI.PageSegMode.PSM_OSD_ONLY
                                     tess.setImage(enhanced.bitmap)
                                     val enhancedOsd = extractOsdOutput(tess)
+                                    if (primaryRawOsd.isNullOrBlank() && enhancedOsd.isNotBlank()) {
+                                        primaryRawOsd = enhancedOsd
+                                    }
                                     val detailed = OcrAutoDetectionPipeline.parseTesseractOsdDetailed(
                                         osdText = enhancedOsd,
                                         regionLabel = "enhanced_${osdVariant.name.lowercase()}"
@@ -170,10 +201,20 @@ class TesseractAndroidOcrEngine(
                     } catch (ce: CancellationException) {
                         runCatching { tess?.stop() }
                         throw ce
+                    } catch (ule: UnsatisfiedLinkError) {
+                        logger.error("TesseractOcrEngine", "Native Tesseract JNI library unavailable during OSD: ${ule.message}")
+                        return@withContext OcrPageScriptDetection(
+                            pageIndex = request.pageIndex,
+                            detectedScripts = emptyList(),
+                            isUncertain = true,
+                            uncertaintyReason = "Native Tesseract OCR engine library is unavailable on this runtime ABI.",
+                            failureCategory = OcrFailureCategory.JNI_UNAVAILABLE,
+                            osdInitSucceeded = false
+                        )
                     } catch (t: Throwable) {
                         logger.warn(
                             "TesseractOcrEngine",
-                            "OSD probe error on page ${request.pageIndex + 1}: ${t::class.simpleName}"
+                            "OSD probe error on page ${request.pageIndex + 1}: ${t::class.simpleName}: ${t.message}"
                         )
                     } finally {
                         runCatching { tess?.recycle() }
@@ -208,7 +249,7 @@ class TesseractAndroidOcrEngine(
                         for (candidateModel in probeModelsByScript.values) {
                             currentCoroutineContext().ensureActive()
                             val modelFile = File(tessdataDir, candidateModel.relativePathInTessdata)
-                            if (!modelFile.exists() || modelFile.length() <= 0L) continue
+                            if (!modelFile.exists() || !modelFile.canRead() || modelFile.length() <= 0L) continue
 
                             val probeResult = runSingleModelProbe(
                                 tessdataParentPath = request.tessdataParentPath,
@@ -233,6 +274,12 @@ class TesseractAndroidOcrEngine(
                         .sortedByDescending { it.confidence }
 
                     if (merged.isEmpty()) {
+                        val cat = if (osdInitOk == false) OcrFailureCategory.INIT_FAILED else OcrFailureCategory.OSD_UNCERTAIN
+                        val msg = if (osdInitOk == false) {
+                            "Tesseract failed to initialize automatic script detection (osd.traineddata). Re-download OSD or choose languages manually."
+                        } else {
+                            "Could not confidently identify the writing script on page ${request.pageIndex + 1}. Choose languages manually for best accuracy."
+                        }
                         OcrPageScriptDetection(
                             pageIndex = request.pageIndex,
                             detectedScripts = emptyList(),
@@ -240,7 +287,10 @@ class TesseractAndroidOcrEngine(
                             rotateDegrees = detectedRotate,
                             orientationConfidence = detectedOrientationConf,
                             isUncertain = true,
-                            uncertaintyReason = "Could not confidently identify the writing script on page ${request.pageIndex + 1}. Choose languages manually for best accuracy."
+                            uncertaintyReason = msg,
+                            failureCategory = cat,
+                            rawOsdOutput = primaryRawOsd,
+                            osdInitSucceeded = osdInitOk
                         )
                     } else {
                         OcrPageScriptDetection(
@@ -249,7 +299,10 @@ class TesseractAndroidOcrEngine(
                             orientationDegrees = detectedOrientation,
                             rotateDegrees = detectedRotate,
                             orientationConfidence = detectedOrientationConf,
-                            isUncertain = false
+                            isUncertain = false,
+                            failureCategory = OcrFailureCategory.NONE,
+                            rawOsdOutput = primaryRawOsd,
+                            osdInitSucceeded = osdInitOk
                         )
                     }
                 } finally {
@@ -287,13 +340,26 @@ class TesseractAndroidOcrEngine(
 
                 val tessdataDir = File(request.tessdataParentPath, "tessdata")
                 val missing = models.filterNot { model ->
-                    File(tessdataDir, model.relativePathInTessdata).let { it.exists() && it.length() > 0L }
+                    File(tessdataDir, model.relativePathInTessdata).let { it.exists() && it.isFile }
                 }
                 if (missing.isNotEmpty()) {
                     val names = missing.joinToString(", ") { it.displayName }
                     return@withContext OcrProcessingResult.Failure(
                         reason = "Missing OCR language pack(s): $names. Download them before running OCR.",
-                        recoverable = true
+                        recoverable = true,
+                        failureCategory = OcrFailureCategory.MODEL_MISSING
+                    )
+                }
+                val unreadableOrEmpty = models.filter { model ->
+                    val f = File(tessdataDir, model.relativePathInTessdata)
+                    !f.canRead() || f.length() <= 0L
+                }
+                if (unreadableOrEmpty.isNotEmpty()) {
+                    val names = unreadableOrEmpty.joinToString(", ") { it.displayName }
+                    return@withContext OcrProcessingResult.Failure(
+                        reason = "OCR language pack(s) are unreadable or corrupted: $names. Re-download to repair.",
+                        recoverable = true,
+                        failureCategory = OcrFailureCategory.MODEL_CORRUPTED
                     )
                 }
 
@@ -314,6 +380,10 @@ class TesseractAndroidOcrEngine(
                     val colorProfile = OcrImagePreprocessor.analyzeColorProfile(argbBitmap)
                     val allPassWordLists = mutableListOf<List<OcrTextWord>>()
                     val fallbackTextPieces = mutableListOf<String>()
+                    val psmModesAttempted = mutableListOf<Int>()
+                    val perPassWordCounts = mutableListOf<Int>()
+                    val perPassMeanConfidences = mutableListOf<Float?>()
+                    var anyInitSucceeded = false
                     var totalVariantsAttempted = 0
 
                     for (batch in modelBatches) {
@@ -324,11 +394,17 @@ class TesseractAndroidOcrEngine(
                             tess = TessBaseAPI()
                             val initialized = tess.init(request.tessdataParentPath, langSpec)
                             if (!initialized) {
+                                logger.warn(
+                                    "TesseractOcrEngine",
+                                    "TessBaseAPI.init failed for langSpec=$langSpec dir=${tessdataDir.absolutePath}"
+                                )
                                 return@withContext OcrProcessingResult.Failure(
                                     reason = "Tesseract failed to initialize language data ($langSpec). Re-download the pack if corrupted.",
-                                    recoverable = true
+                                    recoverable = true,
+                                    failureCategory = OcrFailureCategory.INIT_FAILED
                                 )
                             }
+                            anyInitSucceeded = true
 
                             // Pass 0: Original (with bounded upscaling only for tiny tight region crops)
                             val originalPrepared = OcrImagePreprocessor.renderVariant(
@@ -346,43 +422,42 @@ class TesseractAndroidOcrEngine(
                                 } else {
                                     TessBaseAPI.PageSegMode.PSM_AUTO
                                 }
-                                tess.pageSegMode = primaryPsm
-                                tess.setImage(originalPrepared.bitmap)
-                                val rawText = tess.utF8Text.orEmpty()
-                                if (rawText.isNotBlank()) fallbackTextPieces.add(rawText.trim())
-                                currentCoroutineContext().ensureActive()
-
-                                origWords = extractWordsFromIterator(
+                                val pass0 = runSinglePsmPass(
                                     tess = tess,
-                                    imageWidthPx = originalPrepared.bitmap.width,
-                                    imageHeightPx = originalPrepared.bitmap.height
+                                    bitmap = originalPrepared.bitmap,
+                                    psm = primaryPsm
                                 )
-                                origMeanConf = origWords.mapNotNull { it.confidence }
-                                    .takeIf { it.isNotEmpty() }
-                                    ?.average()
-                                    ?.toFloat() ?: 0f
+                                psmModesAttempted.add(primaryPsm)
+                                perPassWordCounts.add(pass0.words.size)
+                                perPassMeanConfidences.add(pass0.meanConfidence)
+                                if (pass0.rawText.isNotBlank()) fallbackTextPieces.add(pass0.rawText)
+                                origWords = pass0.words
+                                origMeanConf = pass0.meanConfidence ?: 0f
 
-                                // Bounded PSM fallback on the already-loaded image when sparse/UI text yielded <= 2 words
-                                if (origWords.size <= 2) {
-                                    currentCoroutineContext().ensureActive()
-                                    val fallbackPsm = if (primaryPsm == TessBaseAPI.PageSegMode.PSM_SINGLE_BLOCK) {
-                                        TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT
-                                    } else {
-                                        TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT
-                                    }
-                                    tess.pageSegMode = fallbackPsm
-                                    tess.utF8Text // triggers layout/recognition under updated PSM
-                                    val sparseWords = extractWordsFromIterator(
-                                        tess = tess,
-                                        imageWidthPx = originalPrepared.bitmap.width,
-                                        imageHeightPx = originalPrepared.bitmap.height
-                                    )
-                                    if (sparseWords.isNotEmpty()) {
-                                        allPassWordLists.add(sparseWords)
-                                    }
-                                }
                                 if (origWords.isNotEmpty()) {
                                     allPassWordLists.add(origWords)
+                                }
+
+                                // Bounded clean PSM fallback when sparse/UI text yielded <= 2 words:
+                                // Always calls tess.clear() + tess.setImage(...) so Tesseract never reuses stale state
+                                // and never discards Pass 0 words.
+                                if (origWords.size <= 2) {
+                                    currentCoroutineContext().ensureActive()
+                                    val fallbackPsm = TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT
+                                    val sparsePass = runSinglePsmPass(
+                                        tess = tess,
+                                        bitmap = originalPrepared.bitmap,
+                                        psm = fallbackPsm
+                                    )
+                                    psmModesAttempted.add(fallbackPsm)
+                                    perPassWordCounts.add(sparsePass.words.size)
+                                    perPassMeanConfidences.add(sparsePass.meanConfidence)
+                                    if (sparsePass.rawText.isNotBlank() && fallbackTextPieces.isEmpty()) {
+                                        fallbackTextPieces.add(sparsePass.rawText)
+                                    }
+                                    if (sparsePass.words.isNotEmpty()) {
+                                        allPassWordLists.add(sparsePass.words)
+                                    }
                                 }
                             } finally {
                                 originalPrepared.recycleIfOwned()
@@ -414,33 +489,35 @@ class TesseractAndroidOcrEngine(
                                         } else {
                                             TessBaseAPI.PageSegMode.PSM_AUTO
                                         }
-                                        tess.pageSegMode = variantPsm
-                                        tess.setImage(prepared.bitmap)
-                                        val variantText = tess.utF8Text.orEmpty()
-                                        if (variantText.isNotBlank() && fallbackTextPieces.isEmpty()) {
-                                            fallbackTextPieces.add(variantText.trim())
-                                        }
-                                        currentCoroutineContext().ensureActive()
-
-                                        var variantWords = extractWordsFromIterator(
+                                        val variantPass = runSinglePsmPass(
                                             tess = tess,
-                                            imageWidthPx = prepared.bitmap.width,
-                                            imageHeightPx = prepared.bitmap.height
+                                            bitmap = prepared.bitmap,
+                                            psm = variantPsm
                                         )
-                                        if (variantWords.isEmpty() &&
-                                            (variant == OcrPreprocessVariant.CHROMA_BACKGROUND_DISTANCE ||
-                                                variant == OcrPreprocessVariant.INVERTED_LIGHT_ON_DARK)
-                                        ) {
-                                            tess.pageSegMode = TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT
-                                            tess.utF8Text
-                                            variantWords = extractWordsFromIterator(
-                                                tess = tess,
-                                                imageWidthPx = prepared.bitmap.width,
-                                                imageHeightPx = prepared.bitmap.height
-                                            )
+                                        psmModesAttempted.add(variantPsm)
+                                        perPassWordCounts.add(variantPass.words.size)
+                                        perPassMeanConfidences.add(variantPass.meanConfidence)
+                                        if (variantPass.rawText.isNotBlank() && fallbackTextPieces.isEmpty()) {
+                                            fallbackTextPieces.add(variantPass.rawText)
                                         }
-                                        if (variantWords.isNotEmpty()) {
-                                            allPassWordLists.add(variantWords)
+                                        if (variantPass.words.isNotEmpty()) {
+                                            allPassWordLists.add(variantPass.words)
+                                        } else if (variant == OcrPreprocessVariant.CHROMA_BACKGROUND_DISTANCE ||
+                                            variant == OcrPreprocessVariant.INVERTED_LIGHT_ON_DARK
+                                        ) {
+                                            currentCoroutineContext().ensureActive()
+                                            val sparseVariantPsm = TessBaseAPI.PageSegMode.PSM_SPARSE_TEXT
+                                            val sparseVariantPass = runSinglePsmPass(
+                                                tess = tess,
+                                                bitmap = prepared.bitmap,
+                                                psm = sparseVariantPsm
+                                            )
+                                            psmModesAttempted.add(sparseVariantPsm)
+                                            perPassWordCounts.add(sparseVariantPass.words.size)
+                                            perPassMeanConfidences.add(sparseVariantPass.meanConfidence)
+                                            if (sparseVariantPass.words.isNotEmpty()) {
+                                                allPassWordLists.add(sparseVariantPass.words)
+                                            }
                                         }
                                     } finally {
                                         prepared.recycleIfOwned()
@@ -454,20 +531,22 @@ class TesseractAndroidOcrEngine(
                             logger.error("TesseractOcrEngine", "Native Tesseract JNI library unavailable: ${ule.message}")
                             return@withContext OcrProcessingResult.Failure(
                                 reason = "Native Tesseract OCR engine library is unavailable on this runtime ABI.",
-                                recoverable = false
+                                recoverable = false,
+                                failureCategory = OcrFailureCategory.JNI_UNAVAILABLE
                             )
                         } catch (t: Throwable) {
                             logger.error("TesseractOcrEngine", "OCR recognition failed on page ${request.pageIndex + 1}: ${t::class.simpleName}")
                             return@withContext OcrProcessingResult.Failure(
                                 reason = "OCR recognition failed on page ${request.pageIndex + 1}: ${t.message ?: t::class.simpleName}",
-                                recoverable = false
+                                recoverable = false,
+                                failureCategory = OcrFailureCategory.INIT_FAILED
                             )
                         } finally {
                             runCatching { tess?.recycle() }
                         }
                     }
 
-                    val structured = if (allPassWordLists.isNotEmpty()) {
+                    val baseStructured = if (allPassWordLists.isNotEmpty()) {
                         OcrAutoDetectionPipeline.deduplicateAndMergeWords(
                             pageIndex = request.pageIndex,
                             passWordLists = allPassWordLists,
@@ -484,10 +563,18 @@ class TesseractAndroidOcrEngine(
                             variantsAttempted = totalVariantsAttempted.coerceAtLeast(1)
                         )
                     }
+                    val structured = baseStructured.copy(
+                        psmModesAttempted = psmModesAttempted.distinct(),
+                        perPassWordCounts = perPassWordCounts,
+                        perPassMeanConfidences = perPassMeanConfidences,
+                        tesseractInitSucceeded = anyInitSucceeded
+                    )
 
                     logger.info(
                         "TesseractOcrEngine",
-                        "Page ${request.pageIndex + 1} recognized (${models.joinToString("+") { it.code }}, ${modelBatches.size} batch(es), $totalVariantsAttempted pass(es)): ${structured.words.size} words"
+                        "Page ${request.pageIndex + 1} (${argbBitmap.width}x${argbBitmap.height}) recognized " +
+                            "(models=${models.joinToString("+") { it.code }}, batches=${modelBatches.size}, " +
+                            "psms=${psmModesAttempted.distinct()}, passWords=$perPassWordCounts): ${structured.words.size} merged words"
                     )
                     OcrProcessingResult.Success(structured)
                 } finally {
@@ -563,6 +650,47 @@ class TesseractAndroidOcrEngine(
         return utf8
     }
 
+    private data class PsmPassOutcome(
+        val rawText: String,
+        val words: List<OcrTextWord>,
+        val meanConfidence: Float?
+    )
+
+    /**
+     * Executes a single Tesseract recognition pass with deterministic lifecycle:
+     * `clear()` -> `pageSegMode = psm` -> `setImage(bitmap)` -> `utF8Text` -> `resultIterator`.
+     * Never reuses stale recognition state from a previous PSM or image variant.
+     */
+    private suspend fun runSinglePsmPass(
+        tess: TessBaseAPI,
+        bitmap: Bitmap,
+        psm: Int
+    ): PsmPassOutcome {
+        currentCoroutineContext().ensureActive()
+        runCatching { tess.clear() }
+        tess.pageSegMode = psm
+        tess.setImage(bitmap)
+        val rawText = tess.utF8Text.orEmpty().trim()
+        currentCoroutineContext().ensureActive()
+        val words = extractWordsFromIterator(
+            tess = tess,
+            imageWidthPx = bitmap.width,
+            imageHeightPx = bitmap.height
+        )
+        val meanConf = words.mapNotNull { it.confidence }
+            .takeIf { it.isNotEmpty() }
+            ?.average()
+            ?.toFloat()
+            ?: runCatching { tess.meanConfidence().toFloat() }
+                .getOrNull()
+                ?.takeIf { it > 0f }
+        return PsmPassOutcome(
+            rawText = rawText,
+            words = words,
+            meanConfidence = meanConf
+        )
+    }
+
     private fun runSingleModelProbe(
         tessdataParentPath: String,
         modelSpec: String,
@@ -572,6 +700,7 @@ class TesseractAndroidOcrEngine(
         return try {
             tess = TessBaseAPI()
             if (!tess.init(tessdataParentPath, modelSpec)) return null
+            runCatching { tess.clear() }
             tess.pageSegMode = TessBaseAPI.PageSegMode.PSM_AUTO
             tess.setImage(bitmap)
             val text = tess.utF8Text.orEmpty().trim()

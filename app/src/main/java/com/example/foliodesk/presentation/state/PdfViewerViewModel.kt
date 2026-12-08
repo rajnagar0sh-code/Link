@@ -272,6 +272,8 @@ class PdfViewerViewModel(
     private var pendingFocusBoxForPage: Pair<Int, OcrBoundingBox>? = null
     private var lastReportedRenderCount: Int = 0
     private var totalTileRendersPerformedCount: Int = 0
+    private var lastHighQualityUpgradeRequested: Boolean = false
+    private var lastUpgradeDeferredReason: String? = null
 
     init {
         observePageLayoutPreference()
@@ -303,6 +305,53 @@ class PdfViewerViewModel(
         } else {
             0
         }
+
+        val domIndex = ready?.currentPageIndex ?: 0
+        val domPreview = ready?.let {
+            previewCache.get(it.uriReference, domIndex) ?: it.pagePreviews[domIndex]
+        }?.takeIf { !it.bitmap.isRecycled }
+        val domPrevW = domPreview?.bitmap?.width ?: 0
+        val domPrevH = domPreview?.bitmap?.height ?: 0
+        val domDownsampled = ready != null && previewCache.isFallbackResolution(ready.uriReference, domIndex)
+
+        val (reqW, reqH) = if (ready != null) {
+            val geom = ready.geometryForPage(domIndex)
+            PdfViewportCalculator.computeDisplayedPageSizePx(
+                layoutMode = ready.pageLayoutMode,
+                viewportWidthPx = ready.viewportWidthPx,
+                viewportHeightPx = ready.viewportHeightPx,
+                pageWidthPts = geom.widthPoints,
+                pageHeightPts = geom.heightPoints,
+                zoomScale = ready.zoomScale,
+                layoutDensity = ready.layoutDensity
+            )
+        } else {
+            0f to 0f
+        }
+
+        val prevDensityRatio = PdfViewportCalculator.computePreviewPixelDensityRatio(
+            previewWidthPx = domPrevW,
+            previewHeightPx = domPrevH,
+            requiredWidthPx = reqW,
+            requiredHeightPx = reqH
+        )
+
+        val domTiles = ready?.tilesForPage(domIndex).orEmpty().filter { !it.bitmap.isRecycled }
+        val domTileMaxW = domTiles.maxOfOrNull { it.bitmap.width } ?: 0
+        val domTileMaxH = domTiles.maxOfOrNull { it.bitmap.height } ?: 0
+        val domTileEffRatio = if (domTiles.isNotEmpty() && reqW > 1f && reqH > 1f) {
+            domTiles.mapNotNull { tile ->
+                val nr = tile.normalizedRect
+                if (nr.width > 0.001f && nr.height > 0.001f) {
+                    val estFullW = tile.bitmap.width.toFloat() / nr.width
+                    val estFullH = tile.bitmap.height.toFloat() / nr.height
+                    minOf(estFullW / reqW, estFullH / reqH)
+                } else null
+            }.minOrNull() ?: 0f
+        } else {
+            0f
+        }
+
         return PdfViewerRenderDiagnostics(
             previewEntryCount = pStats.entryCount,
             previewMemoryBytes = pStats.currentBytes,
@@ -316,7 +365,22 @@ class PdfViewerViewModel(
             pendingRenderCount = pendingCount,
             missingVisiblePageCount = missingVisible,
             previewDownsampledCount = pStats.downsampledCount,
-            tileDownsampledCount = tStats.downsampledCount
+            tileDownsampledCount = tStats.downsampledCount,
+            dominantPageIndex = domIndex,
+            dominantPreviewWidthPx = domPrevW,
+            dominantPreviewHeightPx = domPrevH,
+            dominantRequiredFullWidthPx = reqW.toInt(),
+            dominantRequiredFullHeightPx = reqH.toInt(),
+            dominantPreviewPixelDensityRatio = prevDensityRatio,
+            zoomScale = ready?.zoomScale ?: 1f,
+            displayDensity = ready?.layoutDensity ?: 1f,
+            dominantVisibleTileCount = domTiles.size,
+            dominantVisibleTileMaxWidthPx = domTileMaxW,
+            dominantVisibleTileMaxHeightPx = domTileMaxH,
+            dominantVisibleTileEffectiveDensityRatio = domTileEffRatio,
+            isDominantPreviewDownsampled = domDownsampled,
+            highQualityUpgradeRequested = lastHighQualityUpgradeRequested,
+            upgradeDeferredOrRejectedReason = lastUpgradeDeferredReason
         )
     }
 
@@ -397,7 +461,7 @@ class PdfViewerViewModel(
             targetPages = adjacentWindow,
             explicitVisiblePages = visibleForMode
         )
-        if (updated.zoomScale > PdfViewportCalculator.TILE_TRIGGER_ZOOM) {
+        if (shouldScheduleTilesForState(updated)) {
             scheduleProgressiveTiles(updated, debounceMs = 40L)
         }
     }
@@ -600,7 +664,7 @@ class PdfViewerViewModel(
         )
         _uiState.value = updated
 
-        if (snap.targetZoom > PdfViewportCalculator.TILE_TRIGGER_ZOOM) {
+        if (shouldScheduleTilesForState(updated)) {
             scheduleProgressiveTiles(updated, debounceMs = highResDebounceMs)
         }
     }
@@ -711,14 +775,17 @@ class PdfViewerViewModel(
                 visiblePageCount = clampedVisible.size,
                 isDominantPage = true,
                 isVisiblePage = true,
-                availablePreviewBudgetBytes = previewCache.reservedVisibleBudgetBytes()
+                availablePreviewBudgetBytes = previewCache.reservedVisibleBudgetBytes(),
+                layoutMode = latest.pageLayoutMode,
+                layoutDensity = latest.layoutDensity
             )
             val expectedOutputW = PdfViewportCalculator.expectedPreviewOutputWidthPx(
                 targetWidthPx = desired,
                 pageWidthPts = geom.widthPoints,
                 pageHeightPts = geom.heightPoints
             )
-            existing.bitmap.width + PREVIEW_UPGRADE_THRESHOLD_PX < expectedOutputW
+            previewCache.isFallbackResolution(latest.uriReference, nextPageIndex) ||
+                existing.bitmap.width + PREVIEW_UPGRADE_THRESHOLD_PX < expectedOutputW
         } ?: false
 
         if (visibleChanged || hasMissingVisible || dominantNeedsUpgrade) {
@@ -731,7 +798,7 @@ class PdfViewerViewModel(
                 targetPages = prefetchWindow,
                 explicitVisiblePages = clampedVisible
             )
-            if (latest.zoomScale > PdfViewportCalculator.TILE_TRIGGER_ZOOM) {
+            if (shouldScheduleTilesForState(latest)) {
                 scheduleProgressiveTiles(latest, debounceMs = highResDebounceMs)
             }
         }
@@ -855,7 +922,7 @@ class PdfViewerViewModel(
 
         if (focusBox != null && updated.pageLayoutMode == PdfPageLayoutMode.SINGLE_PAGE && cachedPreview != null) {
             applyFocusBoxInSinglePage(updated, focusBox)
-        } else if (snap.targetZoom > PdfViewportCalculator.TILE_TRIGGER_ZOOM && cachedPreview != null) {
+        } else if (cachedPreview != null && shouldScheduleTilesForState(updated)) {
             scheduleProgressiveTiles(updated, debounceMs = 20L)
         }
     }
@@ -1321,7 +1388,7 @@ class PdfViewerViewModel(
         val prevCurrent = visiblePageNormalizedRects[current.currentPageIndex]
         visiblePageNormalizedRects = rects
         if (current.pageLayoutMode == PdfPageLayoutMode.SINGLE_PAGE) return
-        if (current.isPinchActive || current.zoomScale <= PdfViewportCalculator.TILE_TRIGGER_ZOOM) return
+        if (current.isPinchActive || !shouldScheduleTilesForState(current)) return
         // Never cancel an active tile render job from an automatic layout positioning callback!
         if (tileRenderJob?.isActive == true) return
 
@@ -1901,6 +1968,8 @@ class PdfViewerViewModel(
 
         val reservedBudget = previewCache.reservedVisibleBudgetBytes()
         val currentPreviewBytes = previewCache.stats().currentBytes
+        var upgradeRequestedThisPass = false
+        var upgradeRejectedReason: String? = null
         val neededTargets = LinkedHashMap<Int, Int>()
         for (pageIdx in candidatePages) {
             val isVisible = pageIdx in clampedVisible
@@ -1914,7 +1983,9 @@ class PdfViewerViewModel(
                 visiblePageCount = clampedVisible.size,
                 isDominantPage = isDominant,
                 isVisiblePage = isVisible,
-                availablePreviewBudgetBytes = reservedBudget
+                availablePreviewBudgetBytes = reservedBudget,
+                layoutMode = current.pageLayoutMode,
+                layoutDensity = current.layoutDensity
             )
             val expectedOutputW = PdfViewportCalculator.expectedPreviewOutputWidthPx(
                 targetWidthPx = desiredWidth,
@@ -1924,19 +1995,32 @@ class PdfViewerViewModel(
             val cached = previewCache.get(uri, pageIdx)
             val isForced = pageIdx in forceRetryPages
             val wasDownsampledUnderPressure = previewCache.isFallbackResolution(uri, pageIdx)
+            val estUpgradeBytes = PdfViewportCalculator.estimatePreviewMemoryBytes(
+                desiredWidth,
+                geom.widthPoints,
+                geom.heightPoints
+            )
             val hasBudgetForUpgrade = !wasDownsampledUnderPressure ||
-                (currentPreviewBytes + PdfViewportCalculator.estimatePreviewMemoryBytes(
-                    desiredWidth,
-                    geom.widthPoints,
-                    geom.heightPoints
-                ) <= reservedBudget)
-            val needsUpgrade = cached != null && isDominant && hasBudgetForUpgrade &&
+                (currentPreviewBytes + estUpgradeBytes <= reservedBudget) ||
+                (isDominant && estUpgradeBytes <= reservedBudget)
+            val widthBelowTarget = cached != null &&
                 (cached.bitmap.width + PREVIEW_UPGRADE_THRESHOLD_PX < expectedOutputW)
+            val wantsUpgrade = cached != null && isVisible && (widthBelowTarget || wasDownsampledUnderPressure)
+            val needsUpgrade = wantsUpgrade && hasBudgetForUpgrade
+            if (isDominant && wantsUpgrade) {
+                if (hasBudgetForUpgrade) {
+                    upgradeRequestedThisPass = true
+                } else {
+                    upgradeRejectedReason = "preview_budget_pressure_fallback_to_tiles"
+                }
+            }
             val hasUnresolvedError = pageIdx in current.pageRenderErrors && !isForced
             if ((cached == null && !hasUnresolvedError) || isForced || needsUpgrade) {
                 neededTargets[pageIdx] = desiredWidth
             }
         }
+        lastHighQualityUpgradeRequested = upgradeRequestedThisPass
+        lastUpgradeDeferredReason = upgradeRejectedReason
 
         var queuedSnapshot: Set<Int> = emptySet()
         var workerJobToStart: Job? = null
@@ -2276,7 +2360,7 @@ class PdfViewerViewModel(
 
                     if (pendingFocus != null && nextState.pageLayoutMode == PdfPageLayoutMode.SINGLE_PAGE) {
                         applyFocusBoxInSinglePage(nextState, pendingFocus)
-                    } else if (pageIdx in visiblePageIndices && nextState.zoomScale > PdfViewportCalculator.TILE_TRIGGER_ZOOM) {
+                    } else if (pageIdx in visiblePageIndices && shouldScheduleTilesForState(nextState)) {
                         applyViewportChangeAndScheduleTiles(nextState, debounceMs = 0L)
                     }
                 }.onFailure { err ->
@@ -2434,7 +2518,7 @@ class PdfViewerViewModel(
         updated: PdfViewerUiState.Ready,
         debounceMs: Long
     ) {
-        if (updated.zoomScale <= PdfViewportCalculator.TILE_TRIGGER_ZOOM) {
+        if (!shouldScheduleTilesForState(updated)) {
             cancelTileRenderingLocked()
             _uiState.value = updated.copy(
                 visibleTiles = emptyList(),
@@ -2554,7 +2638,7 @@ class PdfViewerViewModel(
         debounceMs: Long
     ) {
         if (!engine.supportsRegionTileRendering) return
-        if (snapshot.zoomScale <= PdfViewportCalculator.TILE_TRIGGER_ZOOM) return
+        if (!shouldScheduleTilesForState(snapshot)) return
 
         tileRenderJob?.cancel()
         val generation = tileGenerationCounter.incrementAndGet()
@@ -2571,7 +2655,7 @@ class PdfViewerViewModel(
             }
 
             val live = _uiState.value as? PdfViewerUiState.Ready ?: return@launch
-            if (live.uriReference != targetUri || live.zoomScale <= PdfViewportCalculator.TILE_TRIGGER_ZOOM) {
+            if (live.uriReference != targetUri || !shouldScheduleTilesForState(live)) {
                 return@launch
             }
 
@@ -2771,6 +2855,13 @@ class PdfViewerViewModel(
         }
     }
 
+    private fun shouldScheduleTilesForState(state: PdfViewerUiState.Ready): Boolean {
+        if (!engine.supportsRegionTileRendering) return false
+        if (state.zoomScale > PdfViewportCalculator.TILE_TRIGGER_ZOOM) return true
+        val pages = orderedPagesNeedingTiles(state)
+        return pages.any { pageIdx -> buildTilePlanForPage(state, pageIdx) != null }
+    }
+
     private fun buildTilePlanForPage(
         state: PdfViewerUiState.Ready,
         pageIndex: Int
@@ -2781,6 +2872,9 @@ class PdfViewerViewModel(
         } else {
             visiblePageNormalizedRects[pageIndex]
         }
+        val preview = (previewCache.get(state.uriReference, pageIndex) ?: state.pagePreviews[pageIndex])
+            ?.takeIf { !it.bitmap.isRecycled }
+        val isDownsampled = previewCache.isFallbackResolution(state.uriReference, pageIndex)
         return PdfViewportCalculator.computeTilePlan(
             viewportWidthPx = state.viewportWidthPx,
             viewportHeightPx = state.viewportHeightPx,
@@ -2788,7 +2882,12 @@ class PdfViewerViewModel(
             pageHeightPts = geom.heightPoints,
             zoomScale = state.zoomScale,
             panOffset = state.panOffset,
-            visibleNormalizedRectOverride = visibleOverride
+            visibleNormalizedRectOverride = visibleOverride,
+            layoutMode = state.pageLayoutMode,
+            layoutDensity = state.layoutDensity,
+            currentPreviewWidthPx = preview?.bitmap?.width,
+            currentPreviewHeightPx = preview?.bitmap?.height,
+            isPreviewDownsampled = isDownsampled
         )
     }
 
@@ -2943,7 +3042,7 @@ class PdfViewerViewModel(
     companion object {
         private const val DEFAULT_VIEWPORT_W = 1080f
         private const val DEFAULT_VIEWPORT_H = 1600f
-        private const val PREVIEW_UPGRADE_THRESHOLD_PX = 180
+        private const val PREVIEW_UPGRADE_THRESHOLD_PX = 48
         private const val TILE_PROGRESS_BATCH_SIZE = 4
         const val DEFAULT_HIGH_RES_DEBOUNCE_MS = 140L
     }

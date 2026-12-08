@@ -72,10 +72,29 @@ data class PdfViewerRenderDiagnostics(
     val pendingRenderCount: Int,
     val missingVisiblePageCount: Int,
     val previewDownsampledCount: Long = 0L,
-    val tileDownsampledCount: Long = 0L
+    val tileDownsampledCount: Long = 0L,
+    val dominantPageIndex: Int = 0,
+    val dominantPreviewWidthPx: Int = 0,
+    val dominantPreviewHeightPx: Int = 0,
+    val dominantRequiredFullWidthPx: Int = 0,
+    val dominantRequiredFullHeightPx: Int = 0,
+    val dominantPreviewPixelDensityRatio: Float = 0f,
+    val zoomScale: Float = 1f,
+    val displayDensity: Float = 1f,
+    val dominantVisibleTileCount: Int = 0,
+    val dominantVisibleTileMaxWidthPx: Int = 0,
+    val dominantVisibleTileMaxHeightPx: Int = 0,
+    val dominantVisibleTileEffectiveDensityRatio: Float = 0f,
+    val isDominantPreviewDownsampled: Boolean = false,
+    val highQualityUpgradeRequested: Boolean = false,
+    val upgradeDeferredOrRejectedReason: String? = null
 ) {
     val totalEvictionCount: Long
         get() = previewEvictionCount + tileEvictionCount
+
+    /** Effective displayed pixel density on the dominant visible page (best of preview or active tiles). */
+    val dominantEffectiveDisplayDensityRatio: Float
+        get() = max(dominantPreviewPixelDensityRatio, dominantVisibleTileEffectiveDensityRatio)
 }
 
 /**

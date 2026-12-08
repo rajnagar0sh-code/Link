@@ -90,6 +90,7 @@ object PdfViewportCalculator {
     const val ZOOM_STEP: Float = 0.25f
 
     const val TILE_TRIGGER_ZOOM: Float = 1.20f
+    const val MIN_CRISP_PREVIEW_DENSITY_RATIO: Float = 0.98f
     const val DEFAULT_TILE_SIZE_PX: Int = 640
     const val MAX_TILE_DIMENSION_PX: Int = 1024
     const val MAX_TILES_PER_PLAN: Int = 16
@@ -329,10 +330,102 @@ object PdfViewportCalculator {
     }
 
     /**
-     * Computes a memory-aware full-page preview width proportional to the viewport, simultaneously
-     * visible page count, page role (dominant visible, non-dominant visible, or adjacent prefetch),
-     * and reserved preview memory budget so every visible page gets a crisp, readable preview
-     * without evicting sibling visible pages.
+     * Computes the exact CSS/Compose display dimensions `(widthPx, heightPx)` of a page in the
+     * active [layoutMode] at [zoomScale], matching `PdfViewerLayouts.kt` without height-shrinking
+     * full-width vertical continuous pages.
+     */
+    fun computeDisplayedPageSizePx(
+        layoutMode: com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode,
+        viewportWidthPx: Float,
+        viewportHeightPx: Float,
+        pageWidthPts: Int,
+        pageHeightPts: Int,
+        zoomScale: Float = DEFAULT_ZOOM,
+        layoutDensity: Float = 1f,
+        isSpreadPaired: Boolean = false
+    ): Pair<Float, Float> {
+        val safeViewportW = if (viewportWidthPx > 64f) viewportWidthPx else DEFAULT_VIEWPORT_WIDTH_PX
+        val safeViewportH = if (viewportHeightPx > 64f) viewportHeightPx else DEFAULT_VIEWPORT_HEIGHT_PX
+        val safeDensity = if (layoutDensity.isFinite() && layoutDensity > 0.25f) layoutDensity else 1f
+        val clampedZoom = clampZoom(zoomScale)
+        val geom = PdfPageGeometry(
+            pageIndex = 0,
+            widthPoints = pageWidthPts.coerceAtLeast(1),
+            heightPoints = pageHeightPts.coerceAtLeast(1)
+        )
+        return when (layoutMode) {
+            com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.CONTINUOUS_VERTICAL -> {
+                val contentW = (safeViewportW - 24f * safeDensity).coerceAtLeast(120f)
+                PdfPageLayoutMath.computeContinuousVerticalPageSizePx(
+                    containerWidthPx = contentW,
+                    geometry = geom,
+                    zoomScale = clampedZoom
+                )
+            }
+
+            com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.TWO_PAGE_SPREAD -> {
+                val rowAvailW = (safeViewportW - 24f * safeDensity).coerceAtLeast(160f)
+                val baseGap = 8f * safeDensity
+                val geoms = if (isSpreadPaired) listOf(geom, geom.copy(pageIndex = 1)) else listOf(geom)
+                val rowLayout = PdfPageLayoutMath.computeTwoPageSpreadRowLayout(
+                    rowAvailableWidthPx = rowAvailW,
+                    baseSpreadGapPx = baseGap,
+                    pageGeometries = geoms,
+                    zoomScale = clampedZoom
+                )
+                val first = rowLayout.pages.firstOrNull()
+                if (first != null) first.widthPx to first.heightPx else {
+                    val (bw, bh) = calculateBaseFittedPageSize(safeViewportW, safeViewportH, pageWidthPts, pageHeightPts)
+                    (bw * clampedZoom) to (bh * clampedZoom)
+                }
+            }
+
+            com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.CONTINUOUS_HORIZONTAL -> {
+                val innerW = (safeViewportW - 28f * safeDensity).coerceAtLeast(120f)
+                val innerH = (safeViewportH - 28f * safeDensity).coerceAtLeast(120f)
+                PdfPageLayoutMath.computeContinuousHorizontalPageSizePx(
+                    containerHeightPx = innerH,
+                    containerWidthPx = innerW,
+                    geometry = geom,
+                    zoomScale = clampedZoom
+                )
+            }
+
+            com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.SINGLE_PAGE -> {
+                val (baseW, baseH) = calculateBaseFittedPageSize(
+                    viewportWidthPx = safeViewportW,
+                    viewportHeightPx = safeViewportH,
+                    pageWidthPts = pageWidthPts,
+                    pageHeightPts = pageHeightPts
+                )
+                (baseW * clampedZoom) to (baseH * clampedZoom)
+            }
+        }
+    }
+
+    /**
+     * Ratio of actual preview bitmap pixels to required displayed pixels (`>= 1.0f` means at least
+     * 1:1 physical pixel density on both axes; `< 0.98f` indicates visible upscaling/blurriness).
+     */
+    fun computePreviewPixelDensityRatio(
+        previewWidthPx: Int,
+        previewHeightPx: Int,
+        requiredWidthPx: Float,
+        requiredHeightPx: Float
+    ): Float {
+        if (previewWidthPx <= 0 || previewHeightPx <= 0 || requiredWidthPx <= 1f || requiredHeightPx <= 1f) {
+            return 0f
+        }
+        val ratioX = previewWidthPx.toFloat() / requiredWidthPx
+        val ratioY = previewHeightPx.toFloat() / requiredHeightPx
+        return min(ratioX, ratioY)
+    }
+
+    /**
+     * Computes a memory-aware full-page preview width proportional to the active layout's actual
+     * displayed page width, simultaneously visible page count, page role (dominant visible,
+     * non-dominant visible, or adjacent prefetch), and reserved preview memory budget so every
+     * visible page gets a crisp, readable preview without evicting sibling visible pages.
      */
     fun targetPreviewWidthPx(
         viewportWidthPx: Float,
@@ -342,26 +435,33 @@ object PdfViewportCalculator {
         visiblePageCount: Int = 1,
         isDominantPage: Boolean = true,
         isVisiblePage: Boolean = true,
-        availablePreviewBudgetBytes: Long = 0L
+        availablePreviewBudgetBytes: Long = 0L,
+        layoutMode: com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode =
+            com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.SINGLE_PAGE,
+        layoutDensity: Float = 1f
     ): Int {
         val safeViewportW = if (viewportWidthPx > 64f) viewportWidthPx else DEFAULT_VIEWPORT_WIDTH_PX
         val safeViewportH = if (viewportHeightPx > 64f) viewportHeightPx else DEFAULT_VIEWPORT_HEIGHT_PX
-        val (baseW, _) = calculateBaseFittedPageSize(
+        val (baseW, _) = computeDisplayedPageSizePx(
+            layoutMode = layoutMode,
             viewportWidthPx = safeViewportW,
             viewportHeightPx = safeViewportH,
             pageWidthPts = pageWidthPts,
-            pageHeightPts = pageHeightPts
+            pageHeightPts = pageHeightPts,
+            zoomScale = DEFAULT_ZOOM,
+            layoutDensity = layoutDensity
         )
         val rawPreferred = (baseW * 1.25f).roundToInt().coerceIn(720, MAX_PREVIEW_WIDTH_PX)
         val safeVisibleCount = visiblePageCount.coerceAtLeast(1)
 
         // Role-based scaling: keep dominant visible pages sharpest; share budget smoothly across
-        // multi-page spreads; render off-screen adjacent prefetch pages lighter until viewed.
+        // multi-page spreads; render off-screen adjacent prefetch pages crisp enough to avoid blur
+        // on immediate scroll entry while remaining memory-conscious.
         val roleScale = when {
-            !isVisiblePage -> 0.72f
-            safeVisibleCount >= 4 && !isDominantPage -> 0.72f
-            safeVisibleCount >= 3 && !isDominantPage -> 0.80f
-            safeVisibleCount >= 2 && !isDominantPage -> 0.88f
+            !isVisiblePage -> 0.85f
+            safeVisibleCount >= 4 && !isDominantPage -> 0.78f
+            safeVisibleCount >= 3 && !isDominantPage -> 0.84f
+            safeVisibleCount >= 2 && !isDominantPage -> 0.92f
             else -> 1.0f
         }
         var targetW = (rawPreferred * roleScale).roundToInt()
@@ -509,7 +609,11 @@ object PdfViewportCalculator {
      * Supports effective full-page resolutions all the way up to 8x zoom (e.g., >8000px wide)
      * without allocating a full-page high-res bitmap, capping individual tile dimensions safely.
      *
-     * Returns `null` when zoom is at or below [TILE_TRIGGER_ZOOM] where the base preview is sharp.
+     * Phase 3.2.2.1: Also activates crisp visible-first tiling at `zoomScale <= TILE_TRIGGER_ZOOM`
+     * (including 100% / Fit Page / Fit Width / 105%) whenever [currentPreviewWidthPx] and
+     * [currentPreviewHeightPx] cannot meet [MIN_CRISP_PREVIEW_DENSITY_RATIO] for the actual
+     * displayed page size (e.g. tall pages clamped at 2400px, wide pages, high-DPI displays, or
+     * downsampled fallback previews under memory pressure).
      */
     fun computeTilePlan(
         viewportWidthPx: Float,
@@ -520,21 +624,58 @@ object PdfViewportCalculator {
         panOffset: PdfPanOffset,
         tileSizePx: Int = DEFAULT_TILE_SIZE_PX,
         includePrefetchRing: Boolean = true,
-        visibleNormalizedRectOverride: OcrBoundingBox? = null
+        visibleNormalizedRectOverride: OcrBoundingBox? = null,
+        layoutMode: com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode =
+            com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.SINGLE_PAGE,
+        layoutDensity: Float = 1f,
+        currentPreviewWidthPx: Int? = null,
+        currentPreviewHeightPx: Int? = null,
+        isPreviewDownsampled: Boolean = false
     ): PdfTilePlan? {
-        val bucket = tileQualityBucketForZoom(zoomScale)
-        if (bucket == 0) return null
-
         val safeViewportW = if (viewportWidthPx > 64f) viewportWidthPx else DEFAULT_VIEWPORT_WIDTH_PX
         val safeViewportH = if (viewportHeightPx > 64f) viewportHeightPx else DEFAULT_VIEWPORT_HEIGHT_PX
-        val (baseW, baseH) = calculateBaseFittedPageSize(
+        val clampedZoom = clampZoom(zoomScale)
+
+        val (baseW, baseH) = computeDisplayedPageSizePx(
+            layoutMode = layoutMode,
             viewportWidthPx = safeViewportW,
             viewportHeightPx = safeViewportH,
             pageWidthPts = pageWidthPts,
-            pageHeightPts = pageHeightPts
+            pageHeightPts = pageHeightPts,
+            zoomScale = DEFAULT_ZOOM,
+            layoutDensity = layoutDensity
         )
 
-        val effectiveScale = effectiveScaleForQualityBucket(bucket)
+        val zoomBucket = tileQualityBucketForZoom(clampedZoom)
+        val requiredW = baseW * clampedZoom
+        val requiredH = baseH * clampedZoom
+        val needsCrispLowZoomTiles = if (zoomBucket == 0) {
+            if (isPreviewDownsampled) {
+                true
+            } else if (currentPreviewWidthPx != null && currentPreviewHeightPx != null) {
+                val ratio = computePreviewPixelDensityRatio(
+                    previewWidthPx = currentPreviewWidthPx,
+                    previewHeightPx = currentPreviewHeightPx,
+                    requiredWidthPx = requiredW,
+                    requiredHeightPx = requiredH
+                )
+                ratio < MIN_CRISP_PREVIEW_DENSITY_RATIO
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+
+        if (zoomBucket == 0 && !needsCrispLowZoomTiles) return null
+
+        val bucket = if (zoomBucket > 0) zoomBucket else 1
+        val effectiveScale = if (zoomBucket > 0) {
+            effectiveScaleForQualityBucket(zoomBucket)
+        } else {
+            // Crisp 100%-120% tile density without bloated 2x allocation across long documents
+            max(clampedZoom * 1.25f, 1.15f)
+        }
         val safeTileSize = tileSizePx.coerceIn(256, MAX_TILE_DIMENSION_PX)
         // Preserve exact visual aspect ratio: scale BOTH axes uniformly without independent clamping
         val rawFullW = baseW * effectiveScale

@@ -109,12 +109,18 @@ class AndroidPdfRendererEngine(
     private val logger: DiagnosticLogger
 ) : PdfViewerEngine {
 
+    private data class PageBoxMeta(
+        val rotationDegrees: Int,
+        val cropSignature: Int
+    )
+
     private val mutex = Mutex()
     private var fileDescriptor: ParcelFileDescriptor? = null
     private var renderer: PdfRenderer? = null
     private var fallbackPdDocument: PDDocument? = null
     private var fallbackRenderer: PDFRenderer? = null
     private var currentUri: String? = null
+    private var cachedPageMeta: List<PageBoxMeta> = emptyList()
 
     override suspend fun open(uriReference: String): PdfOpenResult = withContext(Dispatchers.IO) {
         mutex.withLock {
@@ -171,6 +177,7 @@ class AndroidPdfRendererEngine(
                         fileDescriptor = pfd
                         renderer = pdfRenderer
                         currentUri = uriReference
+                        cachedPageMeta = readCanonicalPageMetadata(uri)
                         logger.info("PdfViewerEngine", "Opened PDF via Android PdfRenderer: pages=${pdfRenderer.pageCount}")
                         return@withLock PdfOpenResult.Opened(
                             PdfDocumentInfo(uriReference = uriReference, pageCount = pdfRenderer.pageCount)
@@ -236,13 +243,19 @@ class AndroidPdfRendererEngine(
                         val out = ArrayList<com.example.foliodesk.core.shared.domain.viewer.PdfPageGeometry>(count)
                         for (idx in 0 until count) {
                             activeRenderer.openPage(idx).use { page ->
+                                val meta = cachedPageMeta.getOrNull(idx)
                                 out.add(
                                     com.example.foliodesk.core.shared.domain.viewer.PdfPageGeometry(
                                         pageIndex = idx,
                                         widthPoints = page.width.coerceAtLeast(72),
                                         heightPoints = page.height.coerceAtLeast(72),
-                                        rotationDegrees = 0,
-                                        cropSignature = (page.width * 31) + page.height
+                                        rotationDegrees = meta?.rotationDegrees ?: 0,
+                                        cropSignature = meta?.cropSignature ?: computeCropSignature(
+                                            llx = 0f,
+                                            lly = 0f,
+                                            w = page.width.toFloat(),
+                                            h = page.height.toFloat()
+                                        )
                                     )
                                 )
                             }
@@ -313,13 +326,19 @@ class AndroidPdfRendererEngine(
                             Canvas(bitmap).drawColor(Color.WHITE)
                             page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
 
+                            val meta = cachedPageMeta.getOrNull(pageIndex)
                             PdfRenderedPage(
                                 pageIndex = pageIndex,
                                 bitmap = bitmap,
                                 pageWidthPoints = page.width.coerceAtLeast(72),
                                 pageHeightPoints = page.height.coerceAtLeast(72),
-                                rotationDegrees = 0,
-                                cropSignature = (page.width * 31) + page.height
+                                rotationDegrees = meta?.rotationDegrees ?: 0,
+                                cropSignature = meta?.cropSignature ?: computeCropSignature(
+                                    llx = 0f,
+                                    lly = 0f,
+                                    w = page.width.toFloat(),
+                                    h = page.height.toFloat()
+                                )
                             )
                         }
                     }
@@ -478,15 +497,30 @@ class AndroidPdfRendererEngine(
         fallbackPdDocument = null
         fallbackRenderer = null
         currentUri = null
+        cachedPageMeta = emptyList()
     }
 
-    private fun computeCropSignature(llx: Float, lly: Float, w: Float, h: Float): Int {
-        var hash = llx.roundToInt()
-        hash = 31 * hash + lly.roundToInt()
-        hash = 31 * hash + w.roundToInt()
-        hash = 31 * hash + h.roundToInt()
-        return hash
+    private fun readCanonicalPageMetadata(uri: Uri): List<PageBoxMeta> {
+        return runCatching {
+            runCatching { PDFBoxResourceLoader.init(context.applicationContext) }
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                PDDocument.load(stream).use { doc ->
+                    val list = ArrayList<PageBoxMeta>(doc.numberOfPages)
+                    for (i in 0 until doc.numberOfPages) {
+                        val page = doc.getPage(i)
+                        val box = page.cropBox ?: page.mediaBox
+                        val rot = AndroidPdfFileIo.normalizeRotation(page.rotation)
+                        val sig = computeCropSignature(box.lowerLeftX, box.lowerLeftY, box.width, box.height)
+                        list.add(PageBoxMeta(rotationDegrees = rot, cropSignature = sig))
+                    }
+                    list
+                }
+            }.orEmpty()
+        }.getOrDefault(emptyList())
     }
+
+    private fun computeCropSignature(llx: Float, lly: Float, w: Float, h: Float): Int =
+        com.example.foliodesk.core.shared.ocr.PdfCanonicalPageGeometry.computeCropSignature(llx, lly, w, h)
 
     companion object {
         private const val PREVIEW_MAX_WIDTH_PX = 1600
