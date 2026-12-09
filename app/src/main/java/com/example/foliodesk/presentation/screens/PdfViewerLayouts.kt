@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
@@ -75,13 +76,17 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import com.example.R
 import com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode
 import com.example.foliodesk.core.shared.domain.viewer.PdfAutoScrollConfig
+import com.example.foliodesk.core.shared.domain.viewer.PdfDisplayedContentRect
+import com.example.foliodesk.core.shared.domain.viewer.PdfPageCoordinateMapper
 import com.example.foliodesk.core.shared.domain.viewer.PdfPageGeometry
 import com.example.foliodesk.core.shared.domain.viewer.PdfPageLayoutMath
+import com.example.foliodesk.core.shared.domain.viewer.PdfPageScrubberMath
 import com.example.foliodesk.core.shared.domain.viewer.PdfPrimaryScrollPosition
 import com.example.foliodesk.core.shared.domain.viewer.PdfSelectionAutoScrollMath
 import com.example.foliodesk.core.shared.domain.viewer.PdfTextSelectionState
@@ -90,12 +95,14 @@ import com.example.foliodesk.core.shared.domain.viewer.VisiblePageAxisSpan
 import com.example.foliodesk.core.shared.ocr.OcrBoundingBox
 import com.example.foliodesk.platform.android.pdf.PdfRenderedPage
 import com.example.foliodesk.platform.android.pdf.PdfRenderedTile
+import com.example.foliodesk.presentation.state.PdfScrubberPreviewState
 import com.example.foliodesk.presentation.state.PdfViewerUiState
 import com.example.foliodesk.presentation.theme.FolioTheme
 import kotlinx.coroutines.flow.distinctUntilChanged
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 /**
  * Live pointer drag state for an active text-selection handle, driving edge auto-scrolling and
@@ -126,6 +133,16 @@ private class ViewportAutoScrollExecutorHolder {
 private class ViewportPrimaryScrollHolder {
     @Volatile
     var readPosition: () -> PdfPrimaryScrollPosition = { PdfPrimaryScrollPosition() }
+}
+
+/**
+ * Bridges live continuous `LazyListState` scrubbing (Continuous Vertical, Two-Page Spread,
+ * Continuous Horizontal) into FolioDesk's interactive edge scrubber so dragging immediately
+ * scrolls actual pages and returns the live target page index for the floating thumbnail preview.
+ */
+private class ViewportScrubberBridge {
+    @Volatile
+    var scrollToFraction: (Float) -> Int = { 0 }
 }
 
 /**
@@ -171,6 +188,10 @@ fun PdfPageCanvasStage(
     onRetryPageRender: (Int) -> Unit = {},
     isExternalPageScrubbing: Boolean = false,
     externalActivePageOverlayIndex: Int? = null,
+    scrubberPreviewState: PdfScrubberPreviewState = PdfScrubberPreviewState(),
+    onScrubberDragStart: (Int) -> Unit = {},
+    onScrubberDragPageChanged: (Int) -> Unit = {},
+    onScrubberDragEnd: () -> Unit = {},
     onCanvasRecomposedForTesting: (() -> Unit)? = null
 ) {
     if (onCanvasRecomposedForTesting != null) {
@@ -233,6 +254,7 @@ fun PdfPageCanvasStage(
     var activeSelectionDrag by remember(state.uriReference) { mutableStateOf<ActiveSelectionHandleDrag?>(null) }
     val autoScrollExecutorHolder = remember(state.uriReference) { ViewportAutoScrollExecutorHolder() }
     val primaryScrollHolder = remember(state.uriReference) { ViewportPrimaryScrollHolder() }
+    val scrubberBridge = remember(state.uriReference, state.pageLayoutMode) { ViewportScrubberBridge() }
 
     val currentState by rememberUpdatedState(state)
     val currentOnPrimaryScrollChanged by rememberUpdatedState(onPrimaryScrollPositionChanged)
@@ -245,8 +267,13 @@ fun PdfPageCanvasStage(
     val currentOnDragHandle by rememberUpdatedState(onDragSelectionHandle)
     val currentOnTapOutside by rememberUpdatedState(onTapOutsideText)
     val currentOnVisiblePageRectsUpdated by rememberUpdatedState(onVisiblePageRectsUpdated)
+    val currentOnScrubberDragStart by rememberUpdatedState(onScrubberDragStart)
+    val currentOnScrubberDragPageChanged by rememberUpdatedState(onScrubberDragPageChanged)
+    val currentOnScrubberDragEnd by rememberUpdatedState(onScrubberDragEnd)
 
     var isListScrolling by remember(state.uriReference, state.pageLayoutMode) { mutableStateOf(false) }
+    var isScrubberDragging by remember(state.uriReference, state.pageLayoutMode) { mutableStateOf(false) }
+    var scrubberThumbFraction by remember(state.uriReference, state.pageLayoutMode) { mutableStateOf(0f) }
     var isLivePageIndicatorVisible by remember(state.uriReference) { mutableStateOf(false) }
     var lastIndicatorPageIndex by remember(state.uriReference) { mutableStateOf(state.currentPageIndex) }
 
@@ -695,9 +722,14 @@ fun PdfPageCanvasStage(
                     ContinuousVerticalPdfStage(
                         state = state,
                         availableWidthPx = availableWidthPx,
+                        availableHeightPx = availableHeightPx,
                         onSingleFingerPan = onSingleFingerPan,
                         autoScrollExecutorHolder = autoScrollExecutorHolder,
                         primaryScrollHolder = primaryScrollHolder,
+                        scrubberBridge = scrubberBridge,
+                        onScrubberFractionUpdated = { frac ->
+                            if (!isScrubberDragging) scrubberThumbFraction = frac
+                        },
                         onPrimaryScrollPositionChanged = onPrimaryScrollPositionChanged,
                         onVisiblePagesChanged = onVisiblePagesChanged,
                         onScrollInProgressChanged = { scrolling -> isListScrolling = scrolling },
@@ -711,9 +743,14 @@ fun PdfPageCanvasStage(
                     TwoPageSpreadPdfStage(
                         state = state,
                         availableWidthPx = availableWidthPx,
+                        availableHeightPx = availableHeightPx,
                         onSingleFingerPan = onSingleFingerPan,
                         autoScrollExecutorHolder = autoScrollExecutorHolder,
                         primaryScrollHolder = primaryScrollHolder,
+                        scrubberBridge = scrubberBridge,
+                        onScrubberFractionUpdated = { frac ->
+                            if (!isScrubberDragging) scrubberThumbFraction = frac
+                        },
                         onPrimaryScrollPositionChanged = onPrimaryScrollPositionChanged,
                         onVisiblePagesChanged = onVisiblePagesChanged,
                         onScrollInProgressChanged = { scrolling -> isListScrolling = scrolling },
@@ -731,6 +768,10 @@ fun PdfPageCanvasStage(
                         onSingleFingerPan = onSingleFingerPan,
                         autoScrollExecutorHolder = autoScrollExecutorHolder,
                         primaryScrollHolder = primaryScrollHolder,
+                        scrubberBridge = scrubberBridge,
+                        onScrubberFractionUpdated = { frac ->
+                            if (!isScrubberDragging) scrubberThumbFraction = frac
+                        },
                         onPrimaryScrollPositionChanged = onPrimaryScrollPositionChanged,
                         onVisiblePagesChanged = onVisiblePagesChanged,
                         onScrollInProgressChanged = { scrolling -> isListScrolling = scrolling },
@@ -827,7 +868,7 @@ fun PdfPageCanvasStage(
             Alignment.TopCenter
         }
         AnimatedVisibility(
-            visible = isLivePageIndicatorVisible && state.pageCount > 1,
+            visible = isLivePageIndicatorVisible && !isScrubberDragging && !scrubberPreviewState.isDragging && state.pageCount > 1,
             enter = fadeIn(animationSpec = tween(durationMillis = 120)),
             exit = fadeOut(animationSpec = tween(durationMillis = 220)),
             modifier = Modifier
@@ -856,6 +897,67 @@ fun PdfPageCanvasStage(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                 )
+            }
+        }
+
+        if (state.pageCount > 1) {
+            when (state.pageLayoutMode) {
+                PdfPageLayoutMode.CONTINUOUS_VERTICAL,
+                PdfPageLayoutMode.TWO_PAGE_SPREAD -> {
+                    PdfVerticalPageScrubber(
+                        pageCount = state.pageCount,
+                        currentPageIndex = state.currentPageIndex,
+                        thumbFraction = scrubberThumbFraction,
+                        isListScrolling = isListScrolling,
+                        previewState = scrubberPreviewState,
+                        onScrubStart = { fraction ->
+                            isScrubberDragging = true
+                            scrubberThumbFraction = fraction
+                            val pageIdx = scrubberBridge.scrollToFraction(fraction)
+                            currentOnScrubberDragStart(pageIdx)
+                        },
+                        onScrubMove = { fraction ->
+                            scrubberThumbFraction = fraction
+                            val pageIdx = scrubberBridge.scrollToFraction(fraction)
+                            currentOnScrubberDragPageChanged(pageIdx)
+                        },
+                        onScrubEnd = {
+                            isScrubberDragging = false
+                            currentOnScrubberDragEnd()
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                PdfPageLayoutMode.CONTINUOUS_HORIZONTAL -> {
+                    PdfHorizontalPageScrubber(
+                        pageCount = state.pageCount,
+                        currentPageIndex = state.currentPageIndex,
+                        thumbFraction = scrubberThumbFraction,
+                        isListScrolling = isListScrolling,
+                        previewState = scrubberPreviewState,
+                        onScrubStart = { fraction ->
+                            isScrubberDragging = true
+                            scrubberThumbFraction = fraction
+                            val pageIdx = scrubberBridge.scrollToFraction(fraction)
+                            currentOnScrubberDragStart(pageIdx)
+                        },
+                        onScrubMove = { fraction ->
+                            scrubberThumbFraction = fraction
+                            val pageIdx = scrubberBridge.scrollToFraction(fraction)
+                            currentOnScrubberDragPageChanged(pageIdx)
+                        },
+                        onScrubEnd = {
+                            isScrubberDragging = false
+                            currentOnScrubberDragEnd()
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                PdfPageLayoutMode.SINGLE_PAGE -> {
+                    // Single-page mode keeps FolioDesk's existing Prev/Next & bottom slider controls untouched.
+                }
             }
         }
 
@@ -937,12 +1039,20 @@ private fun hitTestPageNormalizedPoint(
 ): Triple<Int, Float, Float>? {
     for ((pageIdx, rect) in pageRects) {
         if (rect.width <= 1f || rect.height <= 1f) continue
-        if (viewportPoint.x >= rect.left && viewportPoint.x <= rect.right &&
-            viewportPoint.y >= rect.top && viewportPoint.y <= rect.bottom
-        ) {
-            val nx = ((viewportPoint.x - rect.left) / rect.width).coerceIn(0f, 1f)
-            val ny = ((viewportPoint.y - rect.top) / rect.height).coerceIn(0f, 1f)
-            return Triple(pageIdx, nx, ny)
+        val contentRect = PdfDisplayedContentRect(
+            leftPx = rect.left,
+            topPx = rect.top,
+            widthPx = rect.width,
+            heightPx = rect.height
+        )
+        val norm = PdfPageCoordinateMapper.pixelPointToNormalized(
+            pxX = viewportPoint.x,
+            pxY = viewportPoint.y,
+            contentRect = contentRect,
+            requireInside = true
+        )
+        if (norm != null) {
+            return Triple(pageIdx, norm.first, norm.second)
         }
     }
     return null
@@ -1005,9 +1115,6 @@ private fun SinglePagePdfStage(
                     translationX = state.displayPanOffset.x
                     translationY = state.displayPanOffset.y
                 }
-                .onGloballyPositioned { coords ->
-                    onPagePositioned(state.currentPageIndex, coords)
-                }
                 .testTag("viewer_shared_page_container")
         ) {
             PdfPageSurfaceCard(
@@ -1028,6 +1135,7 @@ private fun SinglePagePdfStage(
                 isLoading = state.currentPageIndex in state.renderingPageIndices || state.isRenderingPage,
                 errorMessage = state.pageRenderErrors[state.currentPageIndex],
                 onRetryRender = { onRetryPageRender(state.currentPageIndex) },
+                onContentPositioned = { coords -> onPagePositioned(state.currentPageIndex, coords) },
                 onDisposed = { onPageDisposed(state.currentPageIndex) }
             )
         }
@@ -1038,9 +1146,12 @@ private fun SinglePagePdfStage(
 private fun ContinuousVerticalPdfStage(
     state: PdfViewerUiState.Ready,
     availableWidthPx: Float,
+    availableHeightPx: Float,
     onSingleFingerPan: (Float, Float) -> Pair<Float, Float>,
     autoScrollExecutorHolder: ViewportAutoScrollExecutorHolder,
     primaryScrollHolder: ViewportPrimaryScrollHolder,
+    scrubberBridge: ViewportScrubberBridge,
+    onScrubberFractionUpdated: (Float) -> Unit,
     onPrimaryScrollPositionChanged: (Int, Int) -> Unit,
     onVisiblePagesChanged: (Set<Int>, Int?) -> Unit,
     onScrollInProgressChanged: (Boolean) -> Unit,
@@ -1054,14 +1165,57 @@ private fun ContinuousVerticalPdfStage(
     val currentOnSingleFingerPan by rememberUpdatedState(onSingleFingerPan)
     val currentOnPrimaryScrollChanged by rememberUpdatedState(onPrimaryScrollPositionChanged)
     val currentOnScrollInProgressChanged by rememberUpdatedState(onScrollInProgressChanged)
+    val currentOnScrubberFractionUpdated by rememberUpdatedState(onScrubberFractionUpdated)
     val currentIsPinchActive by rememberUpdatedState(state.isPinchActive)
 
-    DisposableEffect(autoScrollExecutorHolder, primaryScrollHolder, listState) {
+    val horizontalPaddingPx = with(density) { 12.dp.toPx() }
+    val verticalPaddingPx = with(density) { 12.dp.toPx() }
+    val itemSpacingPx = with(density) { 12.dp.toPx() }
+    val contentBaseWidthPx = (availableWidthPx - horizontalPaddingPx * 2f).coerceAtLeast(120f)
+
+    val estimatedItemHeightsPx = remember(
+        state.pageCount,
+        state.pageGeometries,
+        contentBaseWidthPx,
+        state.displayZoomScale
+    ) {
+        List(state.pageCount) { pageIndex ->
+            val geom = state.geometryForPage(pageIndex)
+            PdfPageLayoutMath.computeContinuousVerticalPageSizePx(
+                containerWidthPx = contentBaseWidthPx,
+                geometry = geom,
+                zoomScale = state.displayZoomScale
+            ).second
+        }
+    }
+    val currentEstimatedHeights by rememberUpdatedState(estimatedItemHeightsPx)
+    val currentPageCount by rememberUpdatedState(state.pageCount)
+    val currentViewportHeightPx by rememberUpdatedState(availableHeightPx)
+
+    DisposableEffect(autoScrollExecutorHolder, primaryScrollHolder, scrubberBridge, listState) {
         primaryScrollHolder.readPosition = {
             PdfPrimaryScrollPosition(
                 firstVisibleItemIndex = listState.firstVisibleItemIndex,
                 firstVisibleItemScrollOffsetPx = listState.firstVisibleItemScrollOffset
             )
+        }
+        scrubberBridge.scrollToFraction = { fraction ->
+            val target = PdfPageScrubberMath.mapFractionToScrollTarget(
+                fraction = fraction,
+                itemExtentsPx = currentEstimatedHeights,
+                itemSpacingPx = itemSpacingPx,
+                beforeContentPaddingPx = verticalPaddingPx,
+                afterContentPaddingPx = verticalPaddingPx,
+                viewportMainAxisPx = currentViewportHeightPx,
+                pageCount = currentPageCount
+            )
+            if (currentPageCount > 0) {
+                listState.requestScrollToItem(
+                    index = target.itemIndex.coerceIn(0, currentPageCount - 1),
+                    scrollOffset = target.itemScrollOffsetPx.coerceAtLeast(0)
+                )
+            }
+            target.targetPageIndex
         }
         autoScrollExecutorHolder.execute = { scrollDxPx, scrollDyPx ->
             val consumedY = if (abs(scrollDyPx) > 0.05f) listState.scrollBy(scrollDyPx) else 0f
@@ -1075,6 +1229,7 @@ private fun ContinuousVerticalPdfStage(
         onDispose {
             currentOnScrollInProgressChanged(false)
             primaryScrollHolder.readPosition = { PdfPrimaryScrollPosition() }
+            scrubberBridge.scrollToFraction = { 0 }
             autoScrollExecutorHolder.execute = { _, _ -> 0f to 0f }
         }
     }
@@ -1140,15 +1295,22 @@ private fun ContinuousVerticalPdfStage(
                 if (!currentIsPinchActive) {
                     currentOnPrimaryScrollChanged(firstIdx, firstOffset)
                 }
+                val thumbFrac = PdfPageScrubberMath.computeThumbFraction(
+                    firstVisibleItemIndex = firstIdx,
+                    firstVisibleItemScrollOffsetPx = firstOffset,
+                    itemExtentsPx = currentEstimatedHeights,
+                    itemSpacingPx = itemSpacingPx,
+                    beforeContentPaddingPx = verticalPaddingPx,
+                    afterContentPaddingPx = verticalPaddingPx,
+                    viewportMainAxisPx = currentViewportHeightPx
+                )
+                currentOnScrubberFractionUpdated(thumbFrac)
                 val (visibleSet, dominant) = pageInfo
                 if (visibleSet.isNotEmpty()) {
                     currentOnVisibleChanged(visibleSet, dominant)
                 }
             }
     }
-
-    val horizontalPaddingPx = with(density) { 12.dp.toPx() }
-    val contentBaseWidthPx = (availableWidthPx - horizontalPaddingPx * 2f).coerceAtLeast(120f)
 
     LazyColumn(
         state = listState,
@@ -1186,9 +1348,6 @@ private fun ContinuousVerticalPdfStage(
                 Box(
                     modifier = Modifier
                         .requiredSize(width = pageWDp, height = pageHDp)
-                        .onGloballyPositioned { coords ->
-                            onPagePositioned(pageIndex, coords)
-                        }
                         .then(
                             if (pageIndex == state.currentPageIndex) {
                                 Modifier.testTag("viewer_shared_page_container")
@@ -1215,6 +1374,7 @@ private fun ContinuousVerticalPdfStage(
                         isLoading = pageIndex in state.renderingPageIndices,
                         errorMessage = state.pageRenderErrors[pageIndex],
                         onRetryRender = { onRetryPageRender(pageIndex) },
+                        onContentPositioned = { coords -> onPagePositioned(pageIndex, coords) },
                         onDisposed = { onPageDisposed(pageIndex) }
                     )
                 }
@@ -1227,9 +1387,12 @@ private fun ContinuousVerticalPdfStage(
 private fun TwoPageSpreadPdfStage(
     state: PdfViewerUiState.Ready,
     availableWidthPx: Float,
+    availableHeightPx: Float,
     onSingleFingerPan: (Float, Float) -> Pair<Float, Float>,
     autoScrollExecutorHolder: ViewportAutoScrollExecutorHolder,
     primaryScrollHolder: ViewportPrimaryScrollHolder,
+    scrubberBridge: ViewportScrubberBridge,
+    onScrubberFractionUpdated: (Float) -> Unit,
     onPrimaryScrollPositionChanged: (Int, Int) -> Unit,
     onVisiblePagesChanged: (Set<Int>, Int?) -> Unit,
     onScrollInProgressChanged: (Boolean) -> Unit,
@@ -1249,14 +1412,62 @@ private fun TwoPageSpreadPdfStage(
     val currentOnSingleFingerPan by rememberUpdatedState(onSingleFingerPan)
     val currentOnPrimaryScrollChanged by rememberUpdatedState(onPrimaryScrollPositionChanged)
     val currentOnScrollInProgressChanged by rememberUpdatedState(onScrollInProgressChanged)
+    val currentOnScrubberFractionUpdated by rememberUpdatedState(onScrubberFractionUpdated)
     val currentIsPinchActive by rememberUpdatedState(state.isPinchActive)
 
-    DisposableEffect(autoScrollExecutorHolder, primaryScrollHolder, listState) {
+    val paddingPx = with(density) { 12.dp.toPx() }
+    val itemSpacingPx = with(density) { 12.dp.toPx() }
+    val baseSpreadGapPx = with(density) { 8.dp.toPx() }
+    val rowAvailWidthPx = (availableWidthPx - paddingPx * 2f).coerceAtLeast(160f)
+
+    val estimatedSpreadRowHeightsPx = remember(
+        spreadRows,
+        state.pageGeometries,
+        rowAvailWidthPx,
+        baseSpreadGapPx,
+        state.displayZoomScale
+    ) {
+        spreadRows.map { row ->
+            val rowGeoms = row.pageIndices.map { state.geometryForPage(it) }
+            PdfPageLayoutMath.computeTwoPageSpreadRowLayout(
+                rowAvailableWidthPx = rowAvailWidthPx,
+                baseSpreadGapPx = baseSpreadGapPx,
+                pageGeometries = rowGeoms,
+                zoomScale = state.displayZoomScale
+            ).totalHeightPx
+        }
+    }
+    val spreadRowPageLists = remember(spreadRows) { spreadRows.map { it.pageIndices } }
+    val currentRowHeights by rememberUpdatedState(estimatedSpreadRowHeightsPx)
+    val currentRowPageLists by rememberUpdatedState(spreadRowPageLists)
+    val currentPageCount by rememberUpdatedState(state.pageCount)
+    val currentViewportHeightPx by rememberUpdatedState(availableHeightPx)
+
+    DisposableEffect(autoScrollExecutorHolder, primaryScrollHolder, scrubberBridge, listState) {
         primaryScrollHolder.readPosition = {
             PdfPrimaryScrollPosition(
                 firstVisibleItemIndex = listState.firstVisibleItemIndex,
                 firstVisibleItemScrollOffsetPx = listState.firstVisibleItemScrollOffset
             )
+        }
+        scrubberBridge.scrollToFraction = { fraction ->
+            val target = PdfPageScrubberMath.mapFractionToScrollTarget(
+                fraction = fraction,
+                itemExtentsPx = currentRowHeights,
+                itemSpacingPx = itemSpacingPx,
+                beforeContentPaddingPx = paddingPx,
+                afterContentPaddingPx = paddingPx,
+                viewportMainAxisPx = currentViewportHeightPx,
+                pageCount = currentPageCount,
+                itemPageIndices = currentRowPageLists
+            )
+            if (currentRowHeights.isNotEmpty()) {
+                listState.requestScrollToItem(
+                    index = target.itemIndex.coerceIn(0, currentRowHeights.lastIndex),
+                    scrollOffset = target.itemScrollOffsetPx.coerceAtLeast(0)
+                )
+            }
+            target.targetPageIndex
         }
         autoScrollExecutorHolder.execute = { scrollDxPx, scrollDyPx ->
             val consumedY = if (abs(scrollDyPx) > 0.05f) listState.scrollBy(scrollDyPx) else 0f
@@ -1268,7 +1479,9 @@ private fun TwoPageSpreadPdfStage(
             (-panConsumedX) to consumedY
         }
         onDispose {
+            currentOnScrollInProgressChanged(false)
             primaryScrollHolder.readPosition = { PdfPrimaryScrollPosition() }
+            scrubberBridge.scrollToFraction = { 0 }
             autoScrollExecutorHolder.execute = { _, _ -> 0f to 0f }
         }
     }
@@ -1340,16 +1553,22 @@ private fun TwoPageSpreadPdfStage(
                 if (!currentIsPinchActive) {
                     currentOnPrimaryScrollChanged(firstIdx, firstOffset)
                 }
+                val thumbFrac = PdfPageScrubberMath.computeThumbFraction(
+                    firstVisibleItemIndex = firstIdx,
+                    firstVisibleItemScrollOffsetPx = firstOffset,
+                    itemExtentsPx = currentRowHeights,
+                    itemSpacingPx = itemSpacingPx,
+                    beforeContentPaddingPx = paddingPx,
+                    afterContentPaddingPx = paddingPx,
+                    viewportMainAxisPx = currentViewportHeightPx
+                )
+                currentOnScrubberFractionUpdated(thumbFrac)
                 val (visibleSet, dominant) = pageInfo
                 if (visibleSet.isNotEmpty()) {
                     currentOnVisibleChanged(visibleSet, dominant)
                 }
             }
     }
-
-    val paddingPx = with(density) { 12.dp.toPx() }
-    val baseSpreadGapPx = with(density) { 8.dp.toPx() }
-    val rowAvailWidthPx = (availableWidthPx - paddingPx * 2f).coerceAtLeast(160f)
 
     LazyColumn(
         state = listState,
@@ -1401,9 +1620,6 @@ private fun TwoPageSpreadPdfStage(
                         Box(
                             modifier = Modifier
                                 .requiredSize(width = pageWDp, height = pageHDp)
-                                .onGloballyPositioned { coords ->
-                                    onPagePositioned(pageIndex, coords)
-                                }
                                 .then(
                                     if (pageIndex == state.currentPageIndex) {
                                         Modifier.testTag("viewer_shared_page_container")
@@ -1430,6 +1646,7 @@ private fun TwoPageSpreadPdfStage(
                                 isLoading = pageIndex in state.renderingPageIndices,
                                 errorMessage = state.pageRenderErrors[pageIndex],
                                 onRetryRender = { onRetryPageRender(pageIndex) },
+                                onContentPositioned = { coords -> onPagePositioned(pageIndex, coords) },
                                 onDisposed = { onPageDisposed(pageIndex) }
                             )
                         }
@@ -1448,6 +1665,8 @@ private fun ContinuousHorizontalPdfStage(
     onSingleFingerPan: (Float, Float) -> Pair<Float, Float>,
     autoScrollExecutorHolder: ViewportAutoScrollExecutorHolder,
     primaryScrollHolder: ViewportPrimaryScrollHolder,
+    scrubberBridge: ViewportScrubberBridge,
+    onScrubberFractionUpdated: (Float) -> Unit,
     onPrimaryScrollPositionChanged: (Int, Int) -> Unit,
     onVisiblePagesChanged: (Set<Int>, Int?) -> Unit,
     onScrollInProgressChanged: (Boolean) -> Unit,
@@ -1461,14 +1680,59 @@ private fun ContinuousHorizontalPdfStage(
     val currentOnSingleFingerPan by rememberUpdatedState(onSingleFingerPan)
     val currentOnPrimaryScrollChanged by rememberUpdatedState(onPrimaryScrollPositionChanged)
     val currentOnScrollInProgressChanged by rememberUpdatedState(onScrollInProgressChanged)
+    val currentOnScrubberFractionUpdated by rememberUpdatedState(onScrubberFractionUpdated)
     val currentIsPinchActive by rememberUpdatedState(state.isPinchActive)
 
-    DisposableEffect(autoScrollExecutorHolder, primaryScrollHolder, listState) {
+    val padPx = with(density) { 14.dp.toPx() }
+    val itemSpacingPx = with(density) { 14.dp.toPx() }
+    val innerW = (availableWidthPx - padPx * 2f).coerceAtLeast(120f)
+    val innerH = (availableHeightPx - padPx * 2f).coerceAtLeast(120f)
+
+    val estimatedItemWidthsPx = remember(
+        state.pageCount,
+        state.pageGeometries,
+        innerW,
+        innerH,
+        state.displayZoomScale
+    ) {
+        List(state.pageCount) { pageIndex ->
+            val geom = state.geometryForPage(pageIndex)
+            PdfPageLayoutMath.computeContinuousHorizontalPageSizePx(
+                containerHeightPx = innerH,
+                containerWidthPx = innerW,
+                geometry = geom,
+                zoomScale = state.displayZoomScale
+            ).first
+        }
+    }
+    val currentEstimatedWidths by rememberUpdatedState(estimatedItemWidthsPx)
+    val currentPageCount by rememberUpdatedState(state.pageCount)
+    val currentViewportWidthPx by rememberUpdatedState(availableWidthPx)
+
+    DisposableEffect(autoScrollExecutorHolder, primaryScrollHolder, scrubberBridge, listState) {
         primaryScrollHolder.readPosition = {
             PdfPrimaryScrollPosition(
                 firstVisibleItemIndex = listState.firstVisibleItemIndex,
                 firstVisibleItemScrollOffsetPx = listState.firstVisibleItemScrollOffset
             )
+        }
+        scrubberBridge.scrollToFraction = { fraction ->
+            val target = PdfPageScrubberMath.mapFractionToScrollTarget(
+                fraction = fraction,
+                itemExtentsPx = currentEstimatedWidths,
+                itemSpacingPx = itemSpacingPx,
+                beforeContentPaddingPx = padPx,
+                afterContentPaddingPx = padPx,
+                viewportMainAxisPx = currentViewportWidthPx,
+                pageCount = currentPageCount
+            )
+            if (currentPageCount > 0) {
+                listState.requestScrollToItem(
+                    index = target.itemIndex.coerceIn(0, currentPageCount - 1),
+                    scrollOffset = target.itemScrollOffsetPx.coerceAtLeast(0)
+                )
+            }
+            target.targetPageIndex
         }
         autoScrollExecutorHolder.execute = { scrollDxPx, scrollDyPx ->
             val consumedX = if (abs(scrollDxPx) > 0.05f) listState.scrollBy(scrollDxPx) else 0f
@@ -1480,7 +1744,9 @@ private fun ContinuousHorizontalPdfStage(
             consumedX to (-panConsumedY)
         }
         onDispose {
+            currentOnScrollInProgressChanged(false)
             primaryScrollHolder.readPosition = { PdfPrimaryScrollPosition() }
+            scrubberBridge.scrollToFraction = { 0 }
             autoScrollExecutorHolder.execute = { _, _ -> 0f to 0f }
         }
     }
@@ -1545,16 +1811,22 @@ private fun ContinuousHorizontalPdfStage(
                 if (!currentIsPinchActive) {
                     currentOnPrimaryScrollChanged(firstIdx, firstOffset)
                 }
+                val thumbFrac = PdfPageScrubberMath.computeThumbFraction(
+                    firstVisibleItemIndex = firstIdx,
+                    firstVisibleItemScrollOffsetPx = firstOffset,
+                    itemExtentsPx = currentEstimatedWidths,
+                    itemSpacingPx = itemSpacingPx,
+                    beforeContentPaddingPx = padPx,
+                    afterContentPaddingPx = padPx,
+                    viewportMainAxisPx = currentViewportWidthPx
+                )
+                currentOnScrubberFractionUpdated(thumbFrac)
                 val (visibleSet, dominant) = pageInfo
                 if (visibleSet.isNotEmpty()) {
                     currentOnVisibleChanged(visibleSet, dominant)
                 }
             }
     }
-
-    val padPx = with(density) { 14.dp.toPx() }
-    val innerW = (availableWidthPx - padPx * 2f).coerceAtLeast(120f)
-    val innerH = (availableHeightPx - padPx * 2f).coerceAtLeast(120f)
 
     LazyRow(
         state = listState,
@@ -1593,9 +1865,6 @@ private fun ContinuousHorizontalPdfStage(
                 Box(
                     modifier = Modifier
                         .requiredSize(width = pageWDp, height = pageHDp)
-                        .onGloballyPositioned { coords ->
-                            onPagePositioned(pageIndex, coords)
-                        }
                         .then(
                             if (pageIndex == state.currentPageIndex) {
                                 Modifier.testTag("viewer_shared_page_container")
@@ -1622,6 +1891,7 @@ private fun ContinuousHorizontalPdfStage(
                         isLoading = pageIndex in state.renderingPageIndices,
                         errorMessage = state.pageRenderErrors[pageIndex],
                         onRetryRender = { onRetryPageRender(pageIndex) },
+                        onContentPositioned = { coords -> onPagePositioned(pageIndex, coords) },
                         onDisposed = { onPageDisposed(pageIndex) }
                     )
                 }
@@ -1663,6 +1933,7 @@ private fun PdfPageSurfaceCard(
     isLoading: Boolean,
     errorMessage: String?,
     onRetryRender: () -> Unit,
+    onContentPositioned: (LayoutCoordinates) -> Unit,
     onDisposed: () -> Unit
 ) {
     DisposableEffect(pageIndex) {
@@ -1671,6 +1942,7 @@ private fun PdfPageSurfaceCard(
 
     val activeBitmap = preview?.bitmap?.takeIf { !it.isRecycled }
         ?: fallbackBitmap?.takeIf { !it.isRecycled }
+    val density = LocalDensity.current
 
     Surface(
         shadowElevation = 3.dp,
@@ -1687,138 +1959,169 @@ private fun PdfPageSurfaceCard(
                 }
             )
     ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            if (activeBitmap != null) {
-                Image(
-                    bitmap = activeBitmap.asImageBitmap(),
-                    contentDescription = stringResource(
-                        R.string.viewer_page_counter,
-                        pageIndex + 1,
-                        pageCount
-                    ),
-                    // ContentScale.Fit preserves original bitmap aspect ratio strictly without distortion
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else if (errorMessage != null) {
-                // Recoverable per-page render error state on clean paper surface
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(PdfPagePaperSurface)
-                        .padding(10.dp)
-                        .testTag("viewer_page_error_$pageIndex"),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.ErrorOutline,
-                        contentDescription = null,
-                        tint = PdfPagePaperErrorInk,
-                        modifier = Modifier.size(22.dp)
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = stringResource(R.string.viewer_page_render_failed, pageIndex + 1),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = PdfPagePaperMutedInk,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
-                    OutlinedButton(
-                        onClick = onRetryRender,
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = PdfPagePaperMutedInk
+        // Compute the SINGLE canonical displayed page content rect matching ContentScale.Fit so
+        // the bitmap, high-res tiles, search highlights, text-selection highlights, handles, AND
+        // pointer hit-test LayoutCoordinates bind to the exact same pixel rectangle with zero drift.
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val containerWidthPx = with(density) { maxWidth.toPx().coerceAtLeast(1f) }
+            val containerHeightPx = with(density) { maxHeight.toPx().coerceAtLeast(1f) }
+            val contentRefW = activeBitmap?.width?.toFloat() ?: geometry.visualWidthPointsFloat
+            val contentRefH = activeBitmap?.height?.toFloat() ?: geometry.visualHeightPointsFloat
+            val displayedRect = PdfPageCoordinateMapper.computeDisplayedContentRect(
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                contentWidth = contentRefW,
+                contentHeight = contentRefH
+            )
+            val contentWidthDp = with(density) { displayedRect.widthPx.toDp() }
+            val contentHeightDp = with(density) { displayedRect.heightPx.toDp() }
+
+            Box(
+                modifier = Modifier
+                    .offset {
+                        IntOffset(
+                            x = displayedRect.leftPx.roundToInt(),
+                            y = displayedRect.topPx.roundToInt()
+                        )
+                    }
+                    .size(width = contentWidthDp, height = contentHeightDp)
+                    .onGloballyPositioned { coords ->
+                        onContentPositioned(coords)
+                    }
+            ) {
+                if (activeBitmap != null) {
+                    Image(
+                        bitmap = activeBitmap.asImageBitmap(),
+                        contentDescription = stringResource(
+                            R.string.viewer_page_counter,
+                            pageIndex + 1,
+                            pageCount
                         ),
-                        border = BorderStroke(1.dp, PdfPagePaperMutedInk.copy(alpha = 0.45f)),
+                        // Box dimensions already match activeBitmap's exact aspect ratio via
+                        // computeDisplayedContentRect, so FillBounds renders 1:1 with zero drift.
+                        contentScale = ContentScale.FillBounds,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else if (errorMessage != null) {
+                    // Recoverable per-page render error state on clean paper surface
+                    Column(
                         modifier = Modifier
-                            .heightIn(min = 48.dp)
-                            .testTag("viewer_page_retry_$pageIndex")
+                            .fillMaxSize()
+                            .background(PdfPagePaperSurface)
+                            .padding(10.dp)
+                            .testTag("viewer_page_error_$pageIndex"),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
                     ) {
                         Icon(
-                            imageVector = Icons.Outlined.Refresh,
+                            imageVector = Icons.Outlined.ErrorOutline,
                             contentDescription = null,
-                            modifier = Modifier.size(16.dp)
+                            tint = PdfPagePaperErrorInk,
+                            modifier = Modifier.size(22.dp)
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(text = stringResource(R.string.viewer_page_retry))
-                    }
-                }
-            } else {
-                // Clean light paper loading skeleton while page renders (never dark/number-only blank box)
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(PdfPagePaperSurface)
-                        .padding(horizontal = 20.dp, vertical = 22.dp)
-                        .testTag("viewer_page_loading_$pageIndex")
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(0.55f)
-                                .height(10.dp)
-                                .background(PdfPageSkeletonBar, RoundedCornerShape(4.dp))
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(0.88f)
-                                .height(7.dp)
-                                .background(PdfPageSkeletonBar.copy(alpha = 0.72f), RoundedCornerShape(3.dp))
-                        )
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(0.76f)
-                                .height(7.dp)
-                                .background(PdfPageSkeletonBar.copy(alpha = 0.58f), RoundedCornerShape(3.dp))
-                        )
-                    }
-                    Column(
-                        modifier = Modifier.align(Alignment.Center),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(20.dp),
-                            strokeWidth = 2.dp,
-                            color = FolioTheme.extended.accentCopper
-                        )
+                        Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = stringResource(R.string.viewer_page_loading, pageIndex + 1),
-                            style = MaterialTheme.typography.labelSmall,
+                            text = stringResource(R.string.viewer_page_render_failed, pageIndex + 1),
+                            style = MaterialTheme.typography.labelMedium,
                             color = PdfPagePaperMutedInk,
                             textAlign = TextAlign.Center
                         )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        OutlinedButton(
+                            onClick = onRetryRender,
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = PdfPagePaperMutedInk
+                            ),
+                            border = BorderStroke(1.dp, PdfPagePaperMutedInk.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("viewer_page_retry_$pageIndex")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(text = stringResource(R.string.viewer_page_retry))
+                        }
+                    }
+                } else {
+                    // Clean light paper loading skeleton while page renders (never dark/number-only blank box)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(PdfPagePaperSurface)
+                            .padding(horizontal = 20.dp, vertical = 22.dp)
+                            .testTag("viewer_page_loading_$pageIndex")
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(0.55f)
+                                    .height(10.dp)
+                                    .background(PdfPageSkeletonBar, RoundedCornerShape(4.dp))
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(0.88f)
+                                    .height(7.dp)
+                                    .background(PdfPageSkeletonBar.copy(alpha = 0.72f), RoundedCornerShape(3.dp))
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(0.76f)
+                                    .height(7.dp)
+                                    .background(PdfPageSkeletonBar.copy(alpha = 0.58f), RoundedCornerShape(3.dp))
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.align(Alignment.Center),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                                color = FolioTheme.extended.accentCopper
+                            )
+                            Text(
+                                text = stringResource(R.string.viewer_page_loading, pageIndex + 1),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = PdfPagePaperMutedInk,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
                 }
-            }
 
-            if (tiles.isNotEmpty()) {
-                PdfHighResTileLayer(
-                    tiles = tiles,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
+                if (tiles.isNotEmpty()) {
+                    PdfHighResTileLayer(
+                        tiles = tiles,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
 
-            if (activeSearchBoxes.isNotEmpty() || otherSearchBoxes.isNotEmpty() || isPrimaryPage) {
-                PdfSearchHighlightOverlay(
-                    activeSearchMatchBoxes = activeSearchBoxes,
-                    otherSearchMatchBoxes = otherSearchBoxes,
-                    canvasScaleFactor = canvasScaleFactor,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
+                if (activeSearchBoxes.isNotEmpty() || otherSearchBoxes.isNotEmpty() || isPrimaryPage) {
+                    PdfSearchHighlightOverlay(
+                        activeSearchMatchBoxes = activeSearchBoxes,
+                        otherSearchMatchBoxes = otherSearchBoxes,
+                        canvasScaleFactor = canvasScaleFactor,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
 
-            if (selection != null && selection.isNonEmpty) {
-                PdfCustomTextSelectionOverlay(
-                    selection = selection,
-                    zoomScale = zoomScale,
-                    canvasScaleFactor = canvasScaleFactor,
-                    modifier = Modifier.fillMaxSize()
-                )
+                if (selection != null && selection.isNonEmpty) {
+                    PdfCustomTextSelectionOverlay(
+                        selection = selection,
+                        zoomScale = zoomScale,
+                        canvasScaleFactor = canvasScaleFactor,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
             }
         }
     }

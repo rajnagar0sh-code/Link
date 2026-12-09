@@ -239,10 +239,10 @@ class Phase321VisualInkAndMixedContentOcrRobolectricTest {
 
     @Test
     fun `versioning matches Phase 3_2_1 and handwriting provider remains honestly unavailable offline`() {
-        assertEquals("Phase 3.2.2.1", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.2.2.1-dev", BrandIdentity.VERSION_LABEL)
-        assertEquals("0.3.2.2.1-dev", BuildConfig.VERSION_NAME)
-        assertEquals(12, BuildConfig.VERSION_CODE)
+        assertEquals("Phase 3.3", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.3.3-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("0.3.3-dev", BuildConfig.VERSION_NAME)
+        assertEquals(13, BuildConfig.VERSION_CODE)
 
         val hw = UnavailableHandwritingOcrProvider()
         assertFalse(hw.descriptor.isAvailableOffline)

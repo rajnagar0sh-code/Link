@@ -917,8 +917,8 @@ class Phase26AspectRatioTextGeometryAndAutoScrollRobolectricTest {
 
     @Test
     fun versionMetadataMatchesPhase26Release() {
-        assertEquals("Phase 3.2.2.1", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.2.2.1-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("Phase 3.3", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.3.3-dev", BrandIdentity.VERSION_LABEL)
     }
 
     // ---------------------------------------------------------------------------------------------

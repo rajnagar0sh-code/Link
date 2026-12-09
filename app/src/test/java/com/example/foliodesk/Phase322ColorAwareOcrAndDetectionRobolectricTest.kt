@@ -242,10 +242,10 @@ class Phase322ColorAwareOcrAndDetectionRobolectricTest {
 
     @Test
     fun `versioning matches Phase 3_2_2 and preserves tool catalog and honest handwriting status`() {
-        assertEquals("Phase 3.2.2.1", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.2.2.1-dev", BrandIdentity.VERSION_LABEL)
-        assertEquals("0.3.2.2.1-dev", BuildConfig.VERSION_NAME)
-        assertEquals(12, BuildConfig.VERSION_CODE)
+        assertEquals("Phase 3.3", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.3.3-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("0.3.3-dev", BuildConfig.VERSION_NAME)
+        assertEquals(13, BuildConfig.VERSION_CODE)
 
         val tools = Phase1ToolCatalog.entries
         assertEquals(53, tools.size)

@@ -12,6 +12,7 @@ import com.example.foliodesk.core.shared.ocr.OcrPageScriptDetection
 import com.example.foliodesk.core.shared.ocr.OcrProcessingEngine
 import com.example.foliodesk.core.shared.ocr.OcrProcessingRequest
 import com.example.foliodesk.core.shared.ocr.OcrProcessingResult
+import com.example.foliodesk.core.shared.ocr.OcrRegionDetectionLog
 import com.example.foliodesk.core.shared.ocr.OcrScriptDetectionRequest
 import com.example.foliodesk.core.shared.ocr.OcrTextWord
 import com.example.foliodesk.core.shared.repository.DiagnosticLogger
@@ -24,6 +25,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Android-side [OcrPageImageHandle] wrapping an ARGB_8888 [Bitmap] without leaking Android types
@@ -55,6 +57,7 @@ class TesseractAndroidOcrEngine(
     override val requiresOsdModelForAutoDetect: Boolean = true
 
     private val engineMutex = Mutex()
+    private val osdInitAttemptCounter = AtomicInteger(0)
 
     override suspend fun detectPageScripts(request: OcrScriptDetectionRequest): OcrPageScriptDetection =
         engineMutex.withLock {
@@ -109,12 +112,17 @@ class TesseractAndroidOcrEngine(
                 }
 
                 val collected = mutableListOf<OcrDetectedScript>()
+                val regionLogs = mutableListOf<OcrRegionDetectionLog>()
+                val probeModelsAttempted = mutableListOf<String>()
+                val probeWordCounts = LinkedHashMap<String, Int>()
+                val uncertainSubregionLabels = mutableSetOf<String>()
                 var detectedOrientation = 0
                 var detectedRotate = 0
                 var detectedOrientationConf = 0f
                 var hadUncertainSubregion = false
                 var osdInitOk: Boolean? = null
                 var primaryRawOsd: String? = null
+                val initAttemptNum = osdInitAttemptCounter.incrementAndGet()
 
                 try {
                     val colorProfile = OcrImagePreprocessor.analyzeColorProfile(argbBitmap)
@@ -126,6 +134,11 @@ class TesseractAndroidOcrEngine(
                         tess = TessBaseAPI()
                         val initOk = tess.init(request.tessdataParentPath, OcrLanguageCatalog.OSD_MODEL.tesseractInitCode)
                         osdInitOk = initOk
+                        logger.info(
+                            "TesseractOcrEngine",
+                            "OSD init #$initAttemptNum (${if (initAttemptNum == 1) "cold" else "warm"}) on page ${request.pageIndex + 1}: " +
+                                "ok=$initOk dir=${tessdataDir.absolutePath} osdBytes=${osdFile.length()}"
+                        )
                         if (!initOk) {
                             logger.warn(
                                 "TesseractOcrEngine",
@@ -147,6 +160,18 @@ class TesseractAndroidOcrEngine(
                                     osdText = osdRaw,
                                     regionLabel = label
                                 )
+                                regionLogs.add(
+                                    OcrRegionDetectionLog(
+                                        regionLabel = label,
+                                        rawOsdOutput = osdRaw.take(240).ifBlank { null },
+                                        orientationDegrees = detailed.orientationDegrees,
+                                        rotateDegrees = detailed.rotateDegrees,
+                                        orientationConfidence = detailed.orientationConfidence,
+                                        detectedScriptName = detailed.detectedScript?.scriptName,
+                                        scriptConfidence = detailed.detectedScript?.confidence,
+                                        source = "osd"
+                                    )
+                                )
                                 if (label == "page") {
                                     detectedOrientation = detailed.orientationDegrees
                                     detectedRotate = detailed.rotateDegrees
@@ -156,6 +181,7 @@ class TesseractAndroidOcrEngine(
                                     collected.add(detailed.detectedScript)
                                 } else if (label != "page") {
                                     hadUncertainSubregion = true
+                                    uncertainSubregionLabels.add(label)
                                 }
                             }
 
@@ -187,6 +213,18 @@ class TesseractAndroidOcrEngine(
                                         osdText = enhancedOsd,
                                         regionLabel = "enhanced_${osdVariant.name.lowercase()}"
                                     )
+                                    regionLogs.add(
+                                        OcrRegionDetectionLog(
+                                            regionLabel = "enhanced_${osdVariant.name.lowercase()}",
+                                            rawOsdOutput = enhancedOsd.take(240).ifBlank { null },
+                                            orientationDegrees = detailed.orientationDegrees,
+                                            rotateDegrees = detailed.rotateDegrees,
+                                            orientationConfidence = detailed.orientationConfidence,
+                                            detectedScriptName = detailed.detectedScript?.scriptName,
+                                            scriptConfidence = detailed.detectedScript?.confidence,
+                                            source = "osd_color_retry"
+                                        )
+                                    )
                                     if (detailed.orientationConfidence > detectedOrientationConf) {
                                         detectedOrientation = detailed.orientationDegrees
                                         detectedRotate = detailed.rotateDegrees
@@ -209,7 +247,8 @@ class TesseractAndroidOcrEngine(
                             isUncertain = true,
                             uncertaintyReason = "Native Tesseract OCR engine library is unavailable on this runtime ABI.",
                             failureCategory = OcrFailureCategory.JNI_UNAVAILABLE,
-                            osdInitSucceeded = false
+                            osdInitSucceeded = false,
+                            regionLogs = regionLogs
                         )
                     } catch (t: Throwable) {
                         logger.warn(
@@ -226,42 +265,86 @@ class TesseractAndroidOcrEngine(
                         }
                     }
 
-                    // 2. Bounded installed-model probing (never downloads models silently, never truncates with .take(4)):
-                    //    Runs when OSD yielded no confident script OR when only 1 script was detected with
-                    //    uncertain sub-regions and the user already has other-script models installed locally.
+                    // 2. Bounded installed-model probing (never downloads models silently):
+                    //    Runs when OSD yielded no confident script, low script confidence (< 0.65),
+                    //    region script disagreement, OR single-script OSD with uncertain sub-regions.
+                    //    Strictly independent of orientation confidence.
                     val detectedCanonicalScripts = collected.map { it.scriptName.lowercase() }.toSet()
-                    val shouldProbeInstalled = request.installedModelCodes.isNotEmpty() &&
-                        (collected.isEmpty() || (detectedCanonicalScripts.size == 1 && hadUncertainSubregion))
+                    val regionScriptDisagreement = detectedCanonicalScripts.size > 1
+                    val shouldProbeInstalled = OcrAutoDetectionPipeline.shouldTriggerInstalledModelProbing(
+                        osdDetections = collected,
+                        installedModelCodes = request.installedModelCodes,
+                        hadUncertainSubregion = hadUncertainSubregion,
+                        hadRegionScriptDisagreement = regionScriptDisagreement
+                    )
 
                     if (shouldProbeInstalled) {
-                        // Pick at most one installed recognition model per distinct unfound script
+                        // Prioritize script/* packs first for broadest multilingual coverage per probe, then languages
+                        val sortedInstalled = request.installedModelCodes
+                            .mapNotNull { OcrLanguageCatalog.findModel(it) }
+                            .filter { it.isUserSelectableLanguage || it.code.startsWith("script/") }
+                            .sortedByDescending { it.code.startsWith("script/") }
+
                         val probeModelsByScript = LinkedHashMap<String, com.example.foliodesk.core.shared.ocr.OcrModelDefinition>()
-                        for (code in request.installedModelCodes) {
-                            val def = OcrLanguageCatalog.findModel(code) ?: continue
-                            if (!def.isUserSelectableLanguage && !def.code.startsWith("script/")) continue
+                        for (def in sortedInstalled) {
                             val canonical = OcrLanguageCatalog.findScript(def.scriptName)?.scriptName ?: def.scriptName
-                            if (canonical.lowercase() in detectedCanonicalScripts) continue
+                            // Skip scripts already confidently confirmed by OSD (> 0.72), unless OSD had no results
+                            val existingConf = collected
+                                .filter { it.scriptName.equals(canonical, ignoreCase = true) }
+                                .maxOfOrNull { it.confidence } ?: 0f
+                            if (existingConf >= 0.72f) continue
                             if (canonical !in probeModelsByScript) {
                                 probeModelsByScript[canonical] = def
                             }
+                            if (probeModelsByScript.size >= OcrAutoDetectionPipeline.MAX_INSTALLED_PROBE_MODELS) break
                         }
 
-                        for (candidateModel in probeModelsByScript.values) {
-                            currentCoroutineContext().ensureActive()
-                            val modelFile = File(tessdataDir, candidateModel.relativePathInTessdata)
-                            if (!modelFile.exists() || !modelFile.canRead() || modelFile.length() <= 0L) continue
+                        // Build bounded probe targets: full page plus up to 2 uncertain bands so secondary scripts
+                        // in top/bottom bands are not drowned out by a dominant script elsewhere on the page.
+                        val probeTargets = buildProbeTargets(argbBitmap, uncertainSubregionLabels)
+                        try {
+                            for (candidateModel in probeModelsByScript.values) {
+                                currentCoroutineContext().ensureActive()
+                                val modelFile = File(tessdataDir, candidateModel.relativePathInTessdata)
+                                if (!modelFile.exists() || !modelFile.canRead() || modelFile.length() <= 0L) continue
+                                probeModelsAttempted.add(candidateModel.code)
 
-                            val probeResult = runSingleModelProbe(
-                                tessdataParentPath = request.tessdataParentPath,
-                                modelSpec = candidateModel.tesseractInitCode,
-                                bitmap = argbBitmap
-                            )
-                            if (probeResult != null && probeResult.second >= 55f) {
-                                val unicodeScripts = OcrAutoDetectionPipeline.detectScriptsFromUnicodeText(
-                                    text = probeResult.first,
-                                    regionLabel = "probe_${candidateModel.code}"
-                                )
-                                collected.addAll(unicodeScripts)
+                                var bestProbeWordCount = 0
+                                for ((targetLabel, targetBmp, _) in probeTargets) {
+                                    currentCoroutineContext().ensureActive()
+                                    val probeResult = runSingleModelProbe(
+                                        tessdataParentPath = request.tessdataParentPath,
+                                        modelSpec = candidateModel.tesseractInitCode,
+                                        bitmap = targetBmp
+                                    )
+                                    val wordCount = probeResult?.first?.split(Regex("\\s+"))?.count { it.length >= 2 } ?: 0
+                                    if (wordCount > bestProbeWordCount) bestProbeWordCount = wordCount
+                                    if (probeResult != null && probeResult.second >= 55f) {
+                                        val unicodeScripts = OcrAutoDetectionPipeline.detectScriptsFromUnicodeText(
+                                            text = probeResult.first,
+                                            regionLabel = "probe_${candidateModel.code}_$targetLabel"
+                                        )
+                                        if (unicodeScripts.isNotEmpty()) {
+                                            collected.addAll(unicodeScripts)
+                                            unicodeScripts.forEach { u ->
+                                                regionLogs.add(
+                                                    OcrRegionDetectionLog(
+                                                        regionLabel = "probe_${candidateModel.code}_$targetLabel",
+                                                        detectedScriptName = u.scriptName,
+                                                        scriptConfidence = u.confidence,
+                                                        source = "installed_model_probe"
+                                                    )
+                                                )
+                                            }
+                                            break
+                                        }
+                                    }
+                                }
+                                probeWordCounts[candidateModel.code] = bestProbeWordCount
+                            }
+                        } finally {
+                            for ((_, bmp, shouldRecycle) in probeTargets) {
+                                if (shouldRecycle && !bmp.isRecycled) bmp.recycle()
                             }
                         }
                     }
@@ -290,7 +373,10 @@ class TesseractAndroidOcrEngine(
                             uncertaintyReason = msg,
                             failureCategory = cat,
                             rawOsdOutput = primaryRawOsd,
-                            osdInitSucceeded = osdInitOk
+                            osdInitSucceeded = osdInitOk,
+                            regionLogs = regionLogs,
+                            probeModelsAttempted = probeModelsAttempted,
+                            probeWordCounts = probeWordCounts
                         )
                     } else {
                         OcrPageScriptDetection(
@@ -302,7 +388,10 @@ class TesseractAndroidOcrEngine(
                             isUncertain = false,
                             failureCategory = OcrFailureCategory.NONE,
                             rawOsdOutput = primaryRawOsd,
-                            osdInitSucceeded = osdInitOk
+                            osdInitSucceeded = osdInitOk,
+                            regionLogs = regionLogs,
+                            probeModelsAttempted = probeModelsAttempted,
+                            probeWordCounts = probeWordCounts
                         )
                     }
                 } finally {
@@ -628,6 +717,31 @@ class TesseractAndroidOcrEngine(
             }
         }
         return list
+    }
+
+    private fun buildProbeTargets(
+        fullBitmap: Bitmap,
+        uncertainLabels: Set<String>
+    ): List<Triple<String, Bitmap, Boolean>> {
+        val targets = mutableListOf<Triple<String, Bitmap, Boolean>>()
+        targets.add(Triple("page", fullBitmap, false))
+        val w = fullBitmap.width
+        val h = fullBitmap.height
+        if (w >= 240 && h >= 420 && uncertainLabels.isNotEmpty()) {
+            val bandH = h / 3
+            val selectedBands = listOf("top", "bottom", "middle").filter { it in uncertainLabels }.take(2)
+            for (band in selectedBands) {
+                runCatching {
+                    val bmp = when (band) {
+                        "top" -> Bitmap.createBitmap(fullBitmap, 0, 0, w, bandH)
+                        "middle" -> Bitmap.createBitmap(fullBitmap, 0, bandH, w, bandH)
+                        else -> Bitmap.createBitmap(fullBitmap, 0, bandH * 2, w, h - bandH * 2)
+                    }
+                    targets.add(Triple(band, bmp, true))
+                }
+            }
+        }
+        return targets
     }
 
     /**

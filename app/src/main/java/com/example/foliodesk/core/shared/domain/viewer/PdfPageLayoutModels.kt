@@ -15,11 +15,19 @@ data class PdfPageGeometry(
     val widthPoints: Int,
     val heightPoints: Int,
     val rotationDegrees: Int = 0,
-    val cropSignature: Int = 0
+    val cropSignature: Int = 0,
+    val exactWidthPoints: Float = widthPoints.toFloat(),
+    val exactHeightPoints: Float = heightPoints.toFloat()
 ) {
+    val visualWidthPointsFloat: Float
+        get() = if (exactWidthPoints > 1f) exactWidthPoints else widthPoints.coerceAtLeast(1).toFloat()
+
+    val visualHeightPointsFloat: Float
+        get() = if (exactHeightPoints > 1f) exactHeightPoints else heightPoints.coerceAtLeast(1).toFloat()
+
     val aspectRatio: Float
-        get() = if (widthPoints > 0 && heightPoints > 0) {
-            widthPoints.toFloat() / heightPoints.toFloat()
+        get() = if (visualWidthPointsFloat > 0f && visualHeightPointsFloat > 0f) {
+            visualWidthPointsFloat / visualHeightPointsFloat
         } else {
             1f / 1.4142f
         }

@@ -134,6 +134,7 @@ fun PdfViewerScreen(
     onLayoutMenuToggleTraced: ((expanded: Boolean, durationNanos: Long) -> Unit)? = null
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val scrubberPreviewState by viewModel.scrubberPreviewState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -427,6 +428,10 @@ fun PdfViewerScreen(
                         onRetryPageRender = viewModel::retryPageRender,
                         isExternalPageScrubbing = isScrubbingPageSlider,
                         externalActivePageOverlayIndex = scrubbedPageIndex,
+                        scrubberPreviewState = scrubberPreviewState,
+                        onScrubberDragStart = viewModel::onScrubberDragStart,
+                        onScrubberDragPageChanged = viewModel::onScrubberDragPageChanged,
+                        onScrubberDragEnd = viewModel::onScrubberDragEnd,
                         onCanvasRecomposedForTesting = onCanvasRecomposedForTesting
                     )
                 }

@@ -971,14 +971,26 @@ class PdfOperationViewModel(
                     )
                 }
             } else {
-                _uiState.update {
-                    it.copy(
-                        isDownloadingConsentModels = false,
-                        pendingOcrModelConsent = null,
-                        executionPhase = OperationExecutionPhase.Idle
-                    )
+                container.ocrModelManager.refreshModelStates()
+                val stillMissing = container.ocrModelManager.missingModels(consent.missingModels)
+                if (stillMissing.isNotEmpty()) {
+                    val missingNames = stillMissing.joinToString(", ") { it.displayName }
+                    _uiState.update {
+                        it.copy(
+                            isDownloadingConsentModels = false,
+                            ocrActionMessage = "Verification failed for $missingNames after download. Tap Download & Continue to retry."
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isDownloadingConsentModels = false,
+                            pendingOcrModelConsent = null,
+                            executionPhase = OperationExecutionPhase.Idle
+                        )
+                    }
+                    startProcessing()
                 }
-                startProcessing()
             }
         }
     }

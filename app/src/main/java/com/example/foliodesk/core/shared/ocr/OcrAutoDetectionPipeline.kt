@@ -11,8 +11,72 @@ import kotlin.math.abs
 object OcrAutoDetectionPipeline {
 
     const val MIN_OSD_SCRIPT_CONFIDENCE = 0.35f
+    const val HIGH_OSD_SCRIPT_CONFIDENCE = 0.65f
     const val MIN_OSD_ORIENTATION_CONFIDENCE = 1.5f
     const val MAX_CONCURRENT_MODELS_PER_INIT = 3
+    const val MAX_INSTALLED_PROBE_MODELS = 6
+
+    /**
+     * Determines whether bounded probing of locally installed models should run after OSD.
+     * Crucially separates script reliability from orientation confidence: a confident upright
+     * or 90-degree orientation never prevents script probing when script evidence is weak or
+     * sub-regions disagree / are uncertain.
+     */
+    fun shouldTriggerInstalledModelProbing(
+        osdDetections: List<OcrDetectedScript>,
+        installedModelCodes: Set<String>,
+        hadUncertainSubregion: Boolean,
+        hadRegionScriptDisagreement: Boolean
+    ): Boolean {
+        val probeableInstalled = installedModelCodes.filterNot { it.equals("osd", ignoreCase = true) }
+        if (probeableInstalled.isEmpty()) return false
+        if (osdDetections.isEmpty()) return true
+        val bestScriptConf = osdDetections.maxOfOrNull { it.confidence } ?: 0f
+        if (bestScriptConf < HIGH_OSD_SCRIPT_CONFIDENCE) return true
+        if (hadRegionScriptDisagreement) return true
+        val distinctScripts = osdDetections.mapNotNull { OcrLanguageCatalog.findScript(it.scriptName)?.scriptName }.toSet()
+        if (distinctScripts.size == 1 && hadUncertainSubregion) return true
+        return false
+    }
+
+    /**
+     * Merges script detections from OSD, Unicode script counts, and per-block text language
+     * identification (e.g. ML Kit Language ID). Keeps all distinct scripts found across regions,
+     * preserves specific language hints (such as `asm` vs `ben` on Bengali script) when available,
+     * and prevents one dominant script from erasing a secondary script.
+     */
+    fun mergeScriptAndLanguageEvidence(
+        osdScripts: List<OcrDetectedScript>,
+        unicodeScripts: List<OcrDetectedScript>,
+        languageIdScripts: List<OcrDetectedScript>
+    ): List<OcrDetectedScript> {
+        val all = osdScripts + unicodeScripts + languageIdScripts
+        if (all.isEmpty()) return emptyList()
+
+        val grouped = LinkedHashMap<String, MutableList<OcrDetectedScript>>()
+        for (item in all) {
+            val canonical = OcrLanguageCatalog.findScript(item.scriptName)?.scriptName ?: continue
+            grouped.getOrPut(canonical) { mutableListOf() }.add(item.copy(scriptName = canonical))
+        }
+
+        return grouped.entries.map { (canonical, group) ->
+            val bestOverall = group.maxBy { it.confidence }
+            // Prefer an explicit language-ID or Unicode-distinctive suggestion (e.g. "asm" over generic "ben")
+            val specificSuggestion = group
+                .filter { !it.suggestedLanguageCode.isNullOrBlank() }
+                .sortedWith(
+                    compareByDescending<OcrDetectedScript> { it.suggestedLanguageCode == "asm" }
+                        .thenByDescending { it.regionLabel.startsWith("langid") }
+                        .thenByDescending { it.confidence }
+                )
+                .firstOrNull()
+                ?.suggestedLanguageCode
+            bestOverall.copy(
+                scriptName = canonical,
+                suggestedLanguageCode = specificSuggestion ?: bestOverall.suggestedLanguageCode
+            )
+        }.sortedByDescending { it.confidence }
+    }
 
     /**
      * Structured result parsed from Tesseract OSD (`PSM_OSD_ONLY`) output.
@@ -275,13 +339,32 @@ object OcrAutoDetectionPipeline {
     ): List<OcrModelDefinition> {
         if (detectedScripts.isEmpty()) return emptyList()
 
-        // Deduplicate by canonical script name keeping highest confidence
+        // Deduplicate by canonical script name keeping highest confidence while preserving all distinct explicit language hints
         val bestByScript = LinkedHashMap<String, OcrDetectedScript>()
+        val explicitHintsByScript = LinkedHashMap<String, MutableList<String>>()
         for (detected in detectedScripts.sortedByDescending { it.confidence }) {
             val canonical = OcrLanguageCatalog.findScript(detected.scriptName)?.scriptName ?: continue
+            val hint = detected.suggestedLanguageCode?.takeIf { it.isNotBlank() }
+            if (hint != null) {
+                val hintList = explicitHintsByScript.getOrPut(canonical) { mutableListOf() }
+                if (hintList.none { it.equals(hint, ignoreCase = true) }) {
+                    hintList.add(hint)
+                }
+            }
             val existing = bestByScript[canonical]
-            if (existing == null || detected.confidence > existing.confidence) {
+            if (existing == null) {
                 bestByScript[canonical] = detected.copy(scriptName = canonical)
+            } else {
+                val mergedLang = when {
+                    existing.suggestedLanguageCode == "asm" || detected.suggestedLanguageCode == "asm" -> "asm"
+                    !existing.suggestedLanguageCode.isNullOrBlank() -> existing.suggestedLanguageCode
+                    else -> detected.suggestedLanguageCode
+                }
+                val bestConf = maxOf(existing.confidence, detected.confidence)
+                bestByScript[canonical] = existing.copy(
+                    confidence = bestConf,
+                    suggestedLanguageCode = mergedLang
+                )
             }
         }
 
@@ -290,17 +373,24 @@ object OcrAutoDetectionPipeline {
         val limit = maxModelsPerPage.coerceAtLeast(1)
 
         for (detected in bestByScript.values.take(limit)) {
-            val suggestedLang = detected.suggestedLanguageCode?.let { OcrLanguageCatalog.findModel(it) }
-            val chosen = if (suggestedLang != null && suggestedLang.code.lowercase() in installedLower) {
-                suggestedLang
+            val installedExplicitModels = explicitHintsByScript[detected.scriptName]
+                .orEmpty()
+                .mapNotNull { OcrLanguageCatalog.findModel(it) }
+                .filter { it.code.lowercase() in installedLower }
+            if (installedExplicitModels.isNotEmpty()) {
+                installedExplicitModels.forEach { model ->
+                    if (planned.none { it.code == model.code }) {
+                        planned.add(model)
+                    }
+                }
             } else {
-                OcrLanguageCatalog.selectPreferredModelForScript(
+                val chosen = OcrLanguageCatalog.selectPreferredModelForScript(
                     scriptName = detected.scriptName,
                     installedModelCodes = installedModelCodes
                 )
-            }
-            if (chosen != null && planned.none { it.code == chosen.code }) {
-                planned.add(chosen)
+                if (chosen != null && planned.none { it.code == chosen.code }) {
+                    planned.add(chosen)
+                }
             }
         }
         return planned

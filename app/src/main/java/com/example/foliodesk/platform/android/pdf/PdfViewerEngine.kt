@@ -111,7 +111,9 @@ class AndroidPdfRendererEngine(
 
     private data class PageBoxMeta(
         val rotationDegrees: Int,
-        val cropSignature: Int
+        val cropSignature: Int,
+        val exactVisualWidthPts: Float,
+        val exactVisualHeightPts: Float
     )
 
     private val mutex = Mutex()
@@ -255,7 +257,11 @@ class AndroidPdfRendererEngine(
                                             lly = 0f,
                                             w = page.width.toFloat(),
                                             h = page.height.toFloat()
-                                        )
+                                        ),
+                                        exactWidthPoints = meta?.exactVisualWidthPts?.takeIf { it > 1f }
+                                            ?: page.width.coerceAtLeast(72).toFloat(),
+                                        exactHeightPoints = meta?.exactVisualHeightPts?.takeIf { it > 1f }
+                                            ?: page.height.coerceAtLeast(72).toFloat()
                                     )
                                 )
                             }
@@ -273,16 +279,12 @@ class AndroidPdfRendererEngine(
                             val page = pdDoc.getPage(idx)
                             val box = page.cropBox ?: page.mediaBox
                             val rotation = AndroidPdfFileIo.normalizeRotation(page.rotation)
-                            val visualWidthPts = if (rotation == 90 || rotation == 270) {
-                                box.height.roundToInt().coerceAtLeast(72)
-                            } else {
-                                box.width.roundToInt().coerceAtLeast(72)
-                            }
-                            val visualHeightPts = if (rotation == 90 || rotation == 270) {
-                                box.width.roundToInt().coerceAtLeast(72)
-                            } else {
-                                box.height.roundToInt().coerceAtLeast(72)
-                            }
+                            val exactVisualW = (if (rotation == 90 || rotation == 270) box.height else box.width)
+                                .coerceAtLeast(72f)
+                            val exactVisualH = (if (rotation == 90 || rotation == 270) box.width else box.height)
+                                .coerceAtLeast(72f)
+                            val visualWidthPts = exactVisualW.roundToInt().coerceAtLeast(72)
+                            val visualHeightPts = exactVisualH.roundToInt().coerceAtLeast(72)
                             val cropHash = computeCropSignature(box.lowerLeftX, box.lowerLeftY, box.width, box.height)
                             out.add(
                                 com.example.foliodesk.core.shared.domain.viewer.PdfPageGeometry(
@@ -290,7 +292,9 @@ class AndroidPdfRendererEngine(
                                     widthPoints = visualWidthPts,
                                     heightPoints = visualHeightPts,
                                     rotationDegrees = rotation,
-                                    cropSignature = cropHash
+                                    cropSignature = cropHash,
+                                    exactWidthPoints = exactVisualW,
+                                    exactHeightPoints = exactVisualH
                                 )
                             )
                         }
@@ -354,20 +358,16 @@ class AndroidPdfRendererEngine(
                         val page = pdDoc.getPage(pageIndex)
                         val box = page.cropBox ?: page.mediaBox
                         val rotation = AndroidPdfFileIo.normalizeRotation(page.rotation)
-                        val visualWidthPts = if (rotation == 90 || rotation == 270) {
-                            box.height.roundToInt().coerceAtLeast(72)
-                        } else {
-                            box.width.roundToInt().coerceAtLeast(72)
-                        }
-                        val visualHeightPts = if (rotation == 90 || rotation == 270) {
-                            box.width.roundToInt().coerceAtLeast(72)
-                        } else {
-                            box.height.roundToInt().coerceAtLeast(72)
-                        }
+                        val exactVisualW = (if (rotation == 90 || rotation == 270) box.height else box.width)
+                            .coerceAtLeast(72f)
+                        val exactVisualH = (if (rotation == 90 || rotation == 270) box.width else box.height)
+                            .coerceAtLeast(72f)
+                        val visualWidthPts = exactVisualW.roundToInt().coerceAtLeast(72)
+                        val visualHeightPts = exactVisualH.roundToInt().coerceAtLeast(72)
                         val requestedW = targetWidthPx.coerceIn(360, PREVIEW_MAX_WIDTH_PX).toFloat()
-                        var scale = requestedW / visualWidthPts.toFloat()
-                        if (visualHeightPts.toFloat() * scale > PREVIEW_MAX_HEIGHT_PX) {
-                            scale = PREVIEW_MAX_HEIGHT_PX.toFloat() / visualHeightPts.toFloat()
+                        var scale = requestedW / exactVisualW
+                        if (exactVisualH * scale > PREVIEW_MAX_HEIGHT_PX) {
+                            scale = PREVIEW_MAX_HEIGHT_PX.toFloat() / exactVisualH
                         }
                         scale = scale.coerceIn(0.25f, 3.0f)
                         val renderedBitmap = pdfBoxRenderer.renderImage(pageIndex, scale)
@@ -510,8 +510,17 @@ class AndroidPdfRendererEngine(
                         val page = doc.getPage(i)
                         val box = page.cropBox ?: page.mediaBox
                         val rot = AndroidPdfFileIo.normalizeRotation(page.rotation)
+                        val exactW = (if (rot == 90 || rot == 270) box.height else box.width).coerceAtLeast(1f)
+                        val exactH = (if (rot == 90 || rot == 270) box.width else box.height).coerceAtLeast(1f)
                         val sig = computeCropSignature(box.lowerLeftX, box.lowerLeftY, box.width, box.height)
-                        list.add(PageBoxMeta(rotationDegrees = rot, cropSignature = sig))
+                        list.add(
+                            PageBoxMeta(
+                                rotationDegrees = rot,
+                                cropSignature = sig,
+                                exactVisualWidthPts = exactW,
+                                exactVisualHeightPts = exactH
+                            )
+                        )
                     }
                     list
                 }

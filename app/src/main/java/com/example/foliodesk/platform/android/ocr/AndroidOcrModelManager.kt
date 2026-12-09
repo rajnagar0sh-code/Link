@@ -94,6 +94,7 @@ class HttpUrlConnectionOcrModelDownloader : OcrModelDownloader {
                         }
                     }
                     output.flush()
+                    runCatching { output.fd.sync() }
                 }
             }
             onProgress(1f, downloaded, contentLength.coerceAtLeast(downloaded))
@@ -134,6 +135,7 @@ class AndroidOcrModelManager(
     private val tessdataDir: File
         get() = File(rootParentDir, "tessdata").apply { if (!exists()) mkdirs() }
 
+    private val downloadLocks = ConcurrentHashMap<String, Mutex>()
     private val perModelLocks = ConcurrentHashMap<String, Mutex>()
     private val activeDownloadJobs = ConcurrentHashMap<String, Job>()
     private val activeJobModelRefs = ConcurrentHashMap<String, Set<String>>()
@@ -209,23 +211,46 @@ class AndroidOcrModelManager(
         activeDownloadJobs.remove(modelCode.lowercase())?.cancel()
     }
 
-    override suspend fun verifyModelIntegrity(model: OcrModelDefinition): Boolean = withContext(Dispatchers.IO) {
+    override suspend fun verifyModelIntegrity(model: OcrModelDefinition): Boolean {
+        val key = model.code.lowercase()
+        if (activeDownloadJobs[key]?.isActive == true) return false
+        val mutex = perModelLocks.computeIfAbsent(key) { Mutex() }
+        return mutex.withLock {
+            if (activeDownloadJobs[key]?.isActive == true) return@withLock false
+            withContext(Dispatchers.IO) {
+                verifyModelIntegrityUnlocked(model)
+            }
+        }
+    }
+
+    private fun verifyModelIntegrityUnlocked(model: OcrModelDefinition): Boolean {
+        val key = model.code.lowercase()
+        // Never report a model as installed while an active download is still writing it
+        if (activeDownloadJobs[key]?.isActive == true) {
+            return false
+        }
         val file = modelFileFor(model)
-        if (!file.exists() || !file.isFile) return@withContext false
+        // Clean up stale orphaned temporary artifacts left by an interrupted prior run
+        val orphanPart = File(file.parentFile, "${file.name}.part")
+        val orphanStage = File(file.parentFile, "${file.name}.stage")
+        if (orphanPart.exists()) runCatching { orphanPart.delete() }
+        if (orphanStage.exists()) runCatching { orphanStage.delete() }
+
+        if (!file.exists() || !file.isFile || !file.canRead()) return false
         val validation = validateCandidateFile(model, file)
         if (!validation.isValid) {
             logger.warn("OcrModelManager", "Integrity check failed for ${model.code}: ${validation.reason}")
-            return@withContext false
+            return false
         }
         val sidecar = shaSidecarFileFor(model)
         if (sidecar.exists()) {
             val expectedStoredSha = runCatching { sidecar.readText().trim().lowercase() }.getOrNull()
             if (!expectedStoredSha.isNullOrBlank() && expectedStoredSha != validation.sha256Hex) {
                 logger.warn("OcrModelManager", "SHA-256 mismatch detected for installed ${model.code} model")
-                return@withContext false
+                return false
             }
         }
-        true
+        return true
     }
 
     override suspend fun downloadModel(
@@ -233,25 +258,30 @@ class AndroidOcrModelManager(
         onProgress: suspend (fraction: Float, downloadedBytes: Long, totalBytes: Long) -> Unit
     ): OcrModelDownloadResult {
         val key = model.code.lowercase()
-        val mutex = perModelLocks.computeIfAbsent(key) { Mutex() }
-        return mutex.withLock {
+        val downloadMutex = downloadLocks.computeIfAbsent(key) { Mutex() }
+        val commitMutex = perModelLocks.computeIfAbsent(key) { Mutex() }
+        return downloadMutex.withLock {
             withContext(Dispatchers.IO) {
                 val job = currentCoroutineContext().job
-                activeDownloadJobs[key] = job
-
                 val finalFile = modelFileFor(model)
                 finalFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
                 val tempFile = File(finalFile.parentFile, "${finalFile.name}.part")
                 val sidecarFile = shaSidecarFileFor(model)
 
-                try {
-                    if (verifyModelIntegrity(model)) {
-                        val existingInfo = inspectSingleModel(model)
-                        updateSingleModelState(existingInfo)
-                        onProgress(1f, existingInfo.installedBytes, existingInfo.installedBytes)
-                        return@withContext OcrModelDownloadResult.Success(existingInfo)
+                val alreadyValidInfo = commitMutex.withLock {
+                    if (verifyModelIntegrityUnlocked(model)) {
+                        inspectSingleModel(model).also { updateSingleModelState(it) }
+                    } else {
+                        activeDownloadJobs[key] = job
+                        null
                     }
+                }
+                if (alreadyValidInfo != null) {
+                    onProgress(1f, alreadyValidInfo.installedBytes, alreadyValidInfo.installedBytes)
+                    return@withContext OcrModelDownloadResult.Success(alreadyValidInfo)
+                }
 
+                try {
                     runCatching { tempFile.delete() }
 
                     updateSingleModelState(
@@ -297,64 +327,94 @@ class AndroidOcrModelManager(
                         return@withContext OcrModelDownloadResult.Failure(message = message, isRecoverable = true)
                     }
 
-                    val validation = validateCandidateFile(model, tempFile)
-                    if (!validation.isValid) {
-                        runCatching { tempFile.delete() }
-                        val reason = validation.reason ?: "Downloaded file failed integrity verification."
-                        updateSingleModelState(
-                            OcrModelInfo(
-                                model = model,
-                                state = OcrModelInstallState.CORRUPTED,
-                                expectedBytes = model.approximateSizeBytes,
-                                errorMessage = reason
+                    commitMutex.withLock {
+                        val validation = validateCandidateFile(model, tempFile)
+                        if (!validation.isValid) {
+                            runCatching { tempFile.delete() }
+                            val reason = validation.reason ?: "Downloaded file failed integrity verification."
+                            updateSingleModelState(
+                                OcrModelInfo(
+                                    model = model,
+                                    state = OcrModelInstallState.CORRUPTED,
+                                    expectedBytes = model.approximateSizeBytes,
+                                    errorMessage = reason
+                                )
                             )
-                        )
-                        logger.warn("OcrModelManager", "Downloaded ${model.code} failed verification: $reason")
-                        return@withContext OcrModelDownloadResult.Failure(message = reason, isRecoverable = true)
-                    }
+                            logger.warn("OcrModelManager", "Downloaded ${model.code} failed verification: $reason")
+                            activeDownloadJobs.remove(key, job)
+                            return@withLock OcrModelDownloadResult.Failure(message = reason, isRecoverable = true)
+                        }
 
-                    if (finalFile.exists()) {
-                        finalFile.delete()
-                    }
-                    val moved = tempFile.renameTo(finalFile)
-                    if (!moved || !finalFile.exists()) {
-                        tempFile.copyTo(finalFile, overwrite = true)
-                        tempFile.delete()
-                    }
-                    if (!finalFile.exists() || finalFile.length() <= 0L) {
-                        runCatching { finalFile.delete() }
-                        val err = "Unable to store ${model.displayName} in app storage."
-                        updateSingleModelState(
-                            OcrModelInfo(
-                                model = model,
-                                state = OcrModelInstallState.ERROR,
-                                expectedBytes = model.approximateSizeBytes,
-                                errorMessage = err
+                        if (finalFile.exists()) {
+                            finalFile.delete()
+                        }
+                        val moved = tempFile.renameTo(finalFile)
+                        if (!moved || !finalFile.exists()) {
+                            val stageFile = File(finalFile.parentFile, "${finalFile.name}.stage")
+                            runCatching { stageFile.delete() }
+                            FileInputStream(tempFile).use { input ->
+                                FileOutputStream(stageFile).use { output ->
+                                    input.copyTo(output, bufferSize = 32 * 1024)
+                                    output.flush()
+                                    runCatching { output.fd.sync() }
+                                }
+                            }
+                            if (!stageFile.renameTo(finalFile)) {
+                                stageFile.copyTo(finalFile, overwrite = true)
+                                runCatching { stageFile.delete() }
+                            }
+                            runCatching { tempFile.delete() }
+                        }
+                        if (!finalFile.exists() || !finalFile.canRead() || finalFile.length() <= 0L) {
+                            runCatching { finalFile.delete() }
+                            val err = "Unable to store ${model.displayName} in app storage."
+                            updateSingleModelState(
+                                OcrModelInfo(
+                                    model = model,
+                                    state = OcrModelInstallState.ERROR,
+                                    expectedBytes = model.approximateSizeBytes,
+                                    errorMessage = err
+                                )
                             )
+                            activeDownloadJobs.remove(key, job)
+                            return@withLock OcrModelDownloadResult.Failure(err, isRecoverable = true)
+                        }
+
+                        validation.sha256Hex?.let { sha ->
+                            runCatching {
+                                val sidecarTmp = File(sidecarFile.parentFile, "${sidecarFile.name}.part")
+                                FileOutputStream(sidecarTmp).use { out ->
+                                    out.write(sha.toByteArray(Charsets.UTF_8))
+                                    out.flush()
+                                    runCatching { out.fd.sync() }
+                                }
+                                if (sidecarFile.exists()) sidecarFile.delete()
+                                if (!sidecarTmp.renameTo(sidecarFile)) {
+                                    sidecarFile.writeText(sha)
+                                    sidecarTmp.delete()
+                                }
+                            }
+                        }
+
+                        val installedInfo = OcrModelInfo(
+                            model = model,
+                            state = OcrModelInstallState.INSTALLED,
+                            installedBytes = finalFile.length(),
+                            expectedBytes = finalFile.length(),
+                            downloadProgress = 1f,
+                            sha256Hex = validation.sha256Hex
                         )
-                        return@withContext OcrModelDownloadResult.Failure(err, isRecoverable = true)
+                        activeDownloadJobs.remove(key, job)
+                        updateSingleModelState(installedInfo)
+                        logger.info(
+                            "OcrModelManager",
+                            "Installed ${model.code} (${finalFile.length()} bytes)"
+                        )
+                        OcrModelDownloadResult.Success(installedInfo)
                     }
-
-                    validation.sha256Hex?.let { sha ->
-                        runCatching { sidecarFile.writeText(sha) }
-                    }
-
-                    val installedInfo = OcrModelInfo(
-                        model = model,
-                        state = OcrModelInstallState.INSTALLED,
-                        installedBytes = finalFile.length(),
-                        expectedBytes = finalFile.length(),
-                        downloadProgress = 1f,
-                        sha256Hex = validation.sha256Hex
-                    )
-                    updateSingleModelState(installedInfo)
-                    logger.info(
-                        "OcrModelManager",
-                        "Installed ${model.code} (${finalFile.length()} bytes)"
-                    )
-                    OcrModelDownloadResult.Success(installedInfo)
                 } catch (_: CancellationException) {
                     runCatching { tempFile.delete() }
+                    activeDownloadJobs.remove(key, job)
                     updateSingleModelState(inspectSingleModel(model))
                     OcrModelDownloadResult.Cancelled
                 } finally {

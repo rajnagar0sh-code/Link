@@ -75,8 +75,8 @@ class Phase281PreviewWorkerOwnershipRobolectricTest {
 
     @Test
     fun testB_sameSessionReplacementWorkerRemainsIntactWhenOldWorkerFinalizerRuns() {
-        assertEquals("Phase 3.2.2.1", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.2.2.1-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("Phase 3.3", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.3.3-dev", BrandIdentity.VERSION_LABEL)
 
         val uri = "file:///phase281_same_session_replacement.pdf"
         val engine = BarrierPdfViewerEngine(mapOf(uri to 12))

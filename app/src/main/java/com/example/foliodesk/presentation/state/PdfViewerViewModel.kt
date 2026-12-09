@@ -166,6 +166,18 @@ sealed interface PdfViewerUiState {
     ) : PdfViewerUiState
 }
 
+/**
+ * Isolated floating thumbnail + page-counter preview state for the interactive PDF page scrubber.
+ * Kept in its own `StateFlow` so thumbnail fetches never recompose the main PDF page canvas.
+ */
+data class PdfScrubberPreviewState(
+    val isDragging: Boolean = false,
+    val targetPageIndex: Int = 0,
+    val bitmap: Bitmap? = null,
+    val bitmapPageIndex: Int? = null,
+    val isLoadingThumbnail: Boolean = false
+)
+
 class PdfViewerViewModel(
     private val container: WorkspaceContainer,
     initialDocumentId: String?,
@@ -185,6 +197,9 @@ class PdfViewerViewModel(
     private val _uiState = MutableStateFlow<PdfViewerUiState>(PdfViewerUiState.Loading)
     val uiState: StateFlow<PdfViewerUiState> = _uiState.asStateFlow()
 
+    private val _scrubberPreviewState = MutableStateFlow(PdfScrubberPreviewState())
+    val scrubberPreviewState: StateFlow<PdfScrubberPreviewState> = _scrubberPreviewState.asStateFlow()
+
     private var activeDocumentId: String? = initialDocumentId
     private var activeUriReference: String = initialUriReference
     private var activeLayoutMode: PdfPageLayoutMode = PdfPageLayoutMode.CONTINUOUS_VERTICAL
@@ -192,6 +207,8 @@ class PdfViewerViewModel(
     private var previewRenderJob: Job? = null
     private var tileRenderJob: Job? = null
     private var searchJob: Job? = null
+    private var scrubberThumbnailJob: Job? = null
+    private var latestScrubberPageIndex: Int = 0
     private val documentSessionCounter = AtomicLong(0L)
     private val previewWorkerGenerationCounter = AtomicLong(0L)
     private val renderGenerationCounter = AtomicLong(0L)
@@ -715,6 +732,123 @@ class PdfViewerViewModel(
     }
 
     /**
+     * Begins an interactive scrubber drag session, updating the floating preview bubble and
+     * scheduling a low-cost thumbnail fetch for [pageIndex] without evicting active page caches.
+     */
+    fun onScrubberDragStart(pageIndex: Int) {
+        val current = _uiState.value as? PdfViewerUiState.Ready ?: return
+        val clamped = pageIndex.coerceIn(0, (current.pageCount - 1).coerceAtLeast(0))
+        latestScrubberPageIndex = clamped
+        syncScrubberCurrentPageIfNeeded(clamped)
+        requestScrubberThumbnailForPage(current.uriReference, clamped)
+    }
+
+    /**
+     * Updates the active scrubber target page during continuous drag. Cancels any stale in-flight
+     * thumbnail load immediately so rapid scrubbing across 20–50+ pages never creates a backlog.
+     */
+    fun onScrubberDragPageChanged(pageIndex: Int) {
+        val current = _uiState.value as? PdfViewerUiState.Ready ?: return
+        val clamped = pageIndex.coerceIn(0, (current.pageCount - 1).coerceAtLeast(0))
+        syncScrubberCurrentPageIfNeeded(clamped)
+        val prev = _scrubberPreviewState.value
+        if (prev.isDragging && prev.targetPageIndex == clamped && prev.bitmapPageIndex == clamped) {
+            return
+        }
+        latestScrubberPageIndex = clamped
+        requestScrubberThumbnailForPage(current.uriReference, clamped)
+    }
+
+    /**
+     * Ends the interactive scrubber drag session, canceling any pending thumbnail fetch and
+     * hiding the floating preview card.
+     */
+    fun onScrubberDragEnd() {
+        scrubberThumbnailJob?.cancel()
+        scrubberThumbnailJob = null
+        val prev = _scrubberPreviewState.value
+        if (prev.isDragging || prev.isLoadingThumbnail) {
+            _scrubberPreviewState.value = prev.copy(
+                isDragging = false,
+                isLoadingThumbnail = false
+            )
+        }
+    }
+
+    private fun syncScrubberCurrentPageIfNeeded(targetPageIndex: Int) {
+        val current = _uiState.value as? PdfViewerUiState.Ready ?: return
+        val clamped = targetPageIndex.coerceIn(0, (current.pageCount - 1).coerceAtLeast(0))
+        if (clamped == current.currentPageIndex) return
+        val geom = current.geometryForPage(clamped)
+        val cachedPreview = previewCache.get(current.uriReference, clamped)
+        _uiState.value = current.copy(
+            currentPageIndex = clamped,
+            renderedBitmap = cachedPreview?.bitmap ?: current.renderedBitmap,
+            renderedBitmapPageIndex = if (cachedPreview != null) clamped else current.renderedBitmapPageIndex,
+            renderedWidthPx = cachedPreview?.bitmap?.width ?: current.renderedWidthPx,
+            pageWidthPoints = geom.widthPoints,
+            pageHeightPoints = geom.heightPoints,
+            pageRotationDegrees = geom.rotationDegrees,
+            pageCropSignature = geom.cropSignature,
+            visibleTiles = current.pageTiles[clamped].orEmpty()
+        )
+    }
+
+    private fun requestScrubberThumbnailForPage(uri: String, pageIndex: Int) {
+        val instantHit = previewCache.get(uri, pageIndex)?.bitmap?.takeIf { !it.isRecycled }
+        if (instantHit != null) {
+            scrubberThumbnailJob?.cancel()
+            scrubberThumbnailJob = null
+            _scrubberPreviewState.value = PdfScrubberPreviewState(
+                isDragging = true,
+                targetPageIndex = pageIndex,
+                bitmap = instantHit,
+                bitmapPageIndex = pageIndex,
+                isLoadingThumbnail = false
+            )
+            return
+        }
+
+        val currentPrev = _scrubberPreviewState.value
+        val reusableBitmap = currentPrev.bitmap?.takeIf { !it.isRecycled && currentPrev.bitmapPageIndex == pageIndex }
+        _scrubberPreviewState.value = PdfScrubberPreviewState(
+            isDragging = true,
+            targetPageIndex = pageIndex,
+            bitmap = reusableBitmap,
+            bitmapPageIndex = if (reusableBitmap != null) pageIndex else null,
+            isLoadingThumbnail = reusableBitmap == null
+        )
+
+        scrubberThumbnailJob?.cancel()
+        val sessionId = documentSessionCounter.get()
+        scrubberThumbnailJob = viewModelScope.launch {
+            val loaded = runCatching {
+                thumbnailProvider.loadThumbnail(
+                    uriReference = uri,
+                    pageIndex = pageIndex,
+                    widthPx = SCRUBBER_THUMBNAIL_WIDTH_PX
+                )
+            }.getOrNull()?.takeIf { !it.isRecycled }
+
+            if (!isActive ||
+                sessionId != documentSessionCounter.get() ||
+                uri != activeUriReference ||
+                pageIndex != latestScrubberPageIndex ||
+                !_scrubberPreviewState.value.isDragging
+            ) {
+                return@launch
+            }
+            _scrubberPreviewState.value = PdfScrubberPreviewState(
+                isDragging = true,
+                targetPageIndex = pageIndex,
+                bitmap = loaded,
+                bitmapPageIndex = if (loaded != null) pageIndex else null,
+                isLoadingThumbnail = false
+            )
+        }
+    }
+
+    /**
      * Called by continuous / spread / horizontal layouts as the user scrolls through pages.
      * Updates current dominant page for the counter & slider and triggers bounded lazy rendering.
      */
@@ -729,8 +863,13 @@ class PdfViewerViewModel(
         val visibleChanged = clampedVisible != visiblePageIndices
         visiblePageIndices = clampedVisible
 
-        val nextPageIndex = dominantPageIndex?.coerceIn(0, (current.pageCount - 1).coerceAtLeast(0))
-            ?: current.currentPageIndex
+        val activeScrubber = _scrubberPreviewState.value
+        val nextPageIndex = if (activeScrubber.isDragging) {
+            activeScrubber.targetPageIndex.coerceIn(0, (current.pageCount - 1).coerceAtLeast(0))
+        } else {
+            dominantPageIndex?.coerceIn(0, (current.pageCount - 1).coerceAtLeast(0))
+                ?: current.currentPageIndex
+        }
         if (nextPageIndex != lastDominantPageIndex) {
             scrollDirectionHint = if (nextPageIndex > lastDominantPageIndex) 1 else -1
             lastDominantPageIndex = nextPageIndex
@@ -1887,6 +2026,9 @@ class PdfViewerViewModel(
         tileRenderJob = null
         searchJob?.cancel()
         searchJob = null
+        scrubberThumbnailJob?.cancel()
+        scrubberThumbnailJob = null
+        _scrubberPreviewState.value = PdfScrubberPreviewState()
         tileGenerationCounter.incrementAndGet()
         activeTileRenderCount = 0
         return newSession
@@ -3044,6 +3186,7 @@ class PdfViewerViewModel(
         private const val DEFAULT_VIEWPORT_H = 1600f
         private const val PREVIEW_UPGRADE_THRESHOLD_PX = 48
         private const val TILE_PROGRESS_BATCH_SIZE = 4
+        private const val SCRUBBER_THUMBNAIL_WIDTH_PX = 168
         const val DEFAULT_HIGH_RES_DEBOUNCE_MS = 140L
     }
 }

@@ -1,6 +1,7 @@
 package com.example.foliodesk.platform.android.ocr
 
 import android.content.Context
+import com.example.foliodesk.core.shared.domain.viewer.PdfPageCoordinateMapper
 import com.example.foliodesk.core.shared.ocr.OcrPageResult
 import com.example.foliodesk.core.shared.repository.DiagnosticLogger
 import com.example.foliodesk.platform.android.processing.AndroidPdfFileIo
@@ -183,10 +184,13 @@ class SearchablePdfTextLayerWriter(
                     .coerceIn(4f, effectiveVisualHeightPts * 0.5f)
                 val targetWordWidthPts = (box.width * effectiveVisualWidthPts).coerceAtLeast(2f)
 
-                val baselineNormY = (box.bottom - box.height * 0.18f).coerceIn(0f, 1f)
+                // GlyphlessUnicodeTtfBuilder defines ASCENT=800 (+0.80*em) and DESCENT=-200 (-0.20*em),
+                // so total vertical span == 1.00 * fontSize: baseline at bottom - 0.20*h with
+                // fontSize == targetWordHeightPts round-trips the exact OCR word bounding box.
+                val baselineNormY = (box.bottom - box.height * 0.20f).coerceIn(0f, 1f)
                 val startNormX = box.left.coerceIn(0f, 1f)
 
-                val fontSize = (targetWordHeightPts * 0.85f).coerceIn(4f, 144f)
+                val fontSize = targetWordHeightPts.coerceIn(4f, 144f)
                 val naturalWidthPts = runCatching {
                     (font.getStringWidth(pdfVisualText) / 1000f) * fontSize
                 }.getOrDefault(targetWordWidthPts)
@@ -269,30 +273,20 @@ class SearchablePdfTextLayerWriter(
         boxH: Float,
         rotation: Int
     ): Matrix {
-        return when (rotation) {
-            90 -> {
-                val pdfX = llx + normBaselineY * boxW
-                val pdfY = lly + normX * boxH
-                Matrix(0f, 1f, -1f, 0f, pdfX, pdfY)
-            }
-
-            180 -> {
-                val pdfX = llx + (1f - normX) * boxW
-                val pdfY = lly + normBaselineY * boxH
-                Matrix(-1f, 0f, 0f, -1f, pdfX, pdfY)
-            }
-
-            270 -> {
-                val pdfX = llx + (1f - normBaselineY) * boxW
-                val pdfY = lly + (1f - normX) * boxH
-                Matrix(0f, -1f, 1f, 0f, pdfX, pdfY)
-            }
-
-            else -> {
-                val pdfX = llx + normX * boxW
-                val pdfY = lly + (1f - normBaselineY) * boxH
-                Matrix(1f, 0f, 0f, 1f, pdfX, pdfY)
-            }
+        val (pdfX, pdfY) = PdfPageCoordinateMapper.normalizedVisualToPdfUserPoint(
+            normX = normX,
+            normY = normBaselineY,
+            cropBoxLowerLeftX = llx,
+            cropBoxLowerLeftY = lly,
+            cropBoxWidthPts = boxW,
+            cropBoxHeightPts = boxH,
+            rotationDegrees = rotation
+        )
+        return when (PdfPageCoordinateMapper.normalizeRightAngle(rotation)) {
+            90 -> Matrix(0f, 1f, -1f, 0f, pdfX, pdfY)
+            180 -> Matrix(-1f, 0f, 0f, -1f, pdfX, pdfY)
+            270 -> Matrix(0f, -1f, 1f, 0f, pdfX, pdfY)
+            else -> Matrix(1f, 0f, 0f, 1f, pdfX, pdfY)
         }
     }
 

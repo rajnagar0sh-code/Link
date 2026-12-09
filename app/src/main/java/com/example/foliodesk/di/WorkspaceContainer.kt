@@ -37,8 +37,10 @@ import com.example.foliodesk.platform.android.pdf.PdfViewerEngine
 import com.example.foliodesk.core.shared.ocr.HandwritingOcrProvider
 import com.example.foliodesk.core.shared.ocr.OcrModelManager
 import com.example.foliodesk.core.shared.ocr.OcrProcessingEngine
+import com.example.foliodesk.core.shared.ocr.TextLanguageIdentifier
 import com.example.foliodesk.core.shared.ocr.UnavailableHandwritingOcrProvider
 import com.example.foliodesk.platform.android.ocr.AndroidOcrModelManager
+import com.example.foliodesk.platform.android.ocr.MlKitTextLanguageIdentifier
 import com.example.foliodesk.platform.android.ocr.OcrPdfOperation
 import com.example.foliodesk.platform.android.ocr.PdfPageRegionAnalyzer
 import com.example.foliodesk.platform.android.ocr.SearchablePdfTextLayerWriter
@@ -63,7 +65,8 @@ class WorkspaceContainer(
     context: Context,
     ocrModelManagerOverride: OcrModelManager? = null,
     ocrProcessingEngineOverride: OcrProcessingEngine? = null,
-    handwritingOcrProviderOverride: HandwritingOcrProvider? = null
+    handwritingOcrProviderOverride: HandwritingOcrProvider? = null,
+    textLanguageIdentifierOverride: TextLanguageIdentifier? = null
 ) {
     private val appContext = context.applicationContext
 
@@ -115,6 +118,9 @@ class WorkspaceContainer(
 
     val pdfPageRegionAnalyzer: PdfPageRegionAnalyzer = PdfPageRegionAnalyzer()
 
+    val textLanguageIdentifier: TextLanguageIdentifier =
+        textLanguageIdentifierOverride ?: MlKitTextLanguageIdentifier(logger = logger)
+
     val ocrPdfOperation: OcrPdfOperation = OcrPdfOperation(
         context = appContext,
         fileIo = pdfFileIo,
@@ -123,7 +129,8 @@ class WorkspaceContainer(
         textLayerWriter = searchablePdfTextLayerWriter,
         logger = logger,
         regionAnalyzer = pdfPageRegionAnalyzer,
-        handwritingProvider = handwritingOcrProvider
+        handwritingProvider = handwritingOcrProvider,
+        textLanguageIdentifier = textLanguageIdentifier
     )
 
     val conversionOperations = listOf(

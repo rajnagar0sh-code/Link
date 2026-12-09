@@ -1,5 +1,6 @@
 package com.example.foliodesk.platform.android.pdf
 
+import com.example.foliodesk.core.shared.domain.viewer.PdfPageCoordinateMapper
 import com.example.foliodesk.core.shared.domain.viewer.PdfPageTextLayer
 import com.example.foliodesk.core.shared.domain.viewer.PdfRawExtractedWord
 import com.example.foliodesk.core.shared.domain.viewer.PdfTextGlyphBox
@@ -216,16 +217,14 @@ class PositionedPdfTextExtractor {
          * (which `LegacyPDFStreamEngine` already translates by `(-cropBox.lowerLeftX, -cropBox.lowerLeftY)`)
          * into upright visual normalized `[0..1]` coordinates accounting for clockwise `page.rotation`.
          */
-        private fun pdfPointToNormalizedVisual(pdfX: Float, pdfY: Float): Pair<Float, Float> {
-            val u = pdfX / boxW
-            val v = pdfY / boxH
-            return when (rotation) {
-                90 -> v to u
-                180 -> (1f - u) to v
-                270 -> (1f - v) to (1f - u)
-                else -> u to (1f - v)
-            }
-        }
+        private fun pdfPointToNormalizedVisual(pdfX: Float, pdfY: Float): Pair<Float, Float> =
+            PdfPageCoordinateMapper.pdfCropLocalPointToNormalizedVisual(
+                cropLocalX = pdfX,
+                cropLocalY = pdfY,
+                cropBoxWidthPts = boxW,
+                cropBoxHeightPts = boxH,
+                rotationDegrees = rotation
+            )
 
         /**
          * Computes a tight, rotation-consistent visual normalized bounding box and visual advance

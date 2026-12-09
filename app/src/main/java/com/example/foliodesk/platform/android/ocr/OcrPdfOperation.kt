@@ -30,11 +30,16 @@ import com.example.foliodesk.core.shared.ocr.OcrPageResult
 import com.example.foliodesk.core.shared.ocr.OcrProcessingEngine
 import com.example.foliodesk.core.shared.ocr.OcrProcessingRequest
 import com.example.foliodesk.core.shared.ocr.OcrProcessingResult
+import com.example.foliodesk.core.shared.ocr.OcrRegionDetectionLog
 import com.example.foliodesk.core.shared.ocr.OcrScriptDetectionRequest
 import com.example.foliodesk.core.shared.ocr.OcrSourceResolutionStrategy
+import com.example.foliodesk.core.shared.ocr.OcrTextLanguageAnalyzer
 import com.example.foliodesk.core.shared.ocr.OcrTextWord
 import com.example.foliodesk.core.shared.ocr.PdfCanonicalPageGeometry
+import com.example.foliodesk.core.shared.ocr.TextBlockLanguageReport
+import com.example.foliodesk.core.shared.ocr.TextLanguageIdentifier
 import com.example.foliodesk.core.shared.ocr.UnavailableHandwritingOcrProvider
+import com.example.foliodesk.core.shared.ocr.UnavailableTextLanguageIdentifier
 import com.example.foliodesk.core.shared.processing.ExpectedOutputCheck
 import com.example.foliodesk.core.shared.processing.OperationSpecValidator
 import com.example.foliodesk.core.shared.processing.OutputVerificationSpec
@@ -94,7 +99,8 @@ class OcrPdfOperation(
     private val logger: DiagnosticLogger,
     private val regionAnalyzer: PdfPageRegionAnalyzer = PdfPageRegionAnalyzer(),
     private val handwritingProvider: HandwritingOcrProvider = UnavailableHandwritingOcrProvider(),
-    private val sourceExtractor: PdfOcrPageSourceExtractor = PdfOcrPageSourceExtractor(logger)
+    private val sourceExtractor: PdfOcrPageSourceExtractor = PdfOcrPageSourceExtractor(logger),
+    private val textLanguageIdentifier: TextLanguageIdentifier = UnavailableTextLanguageIdentifier
 ) : PdfOperation {
 
     override val toolId: String = Phase1ToolCatalog.TOOL_OCR_PDF
@@ -260,7 +266,7 @@ class OcrPdfOperation(
 
                 val pdfBoxRenderer = PDFRenderer(doc)
                 val tessdataParentPath = modelManager.getTessdataParentDirectoryPath()
-                val installedCodesSnapshot = modelManager.installedModelCodes()
+                var installedCodesSnapshot = modelManager.installedModelCodes()
 
                 // Phase 1: Full structural analysis + canonical geometry + source-aware resolution plan
                 // for EVERY page (preserving native scan detail and preventing 2000px full-page downscale).
@@ -328,6 +334,10 @@ class OcrPdfOperation(
                 val perPagePlannedModels = LinkedHashMap<Int, List<OcrModelDefinition>>()
                 val perPageOrientationRotation = LinkedHashMap<Int, Int>()
                 val perRegionOrientationRotation = LinkedHashMap<String, Int>()
+                val perPageRegionLogs = LinkedHashMap<Int, MutableList<OcrRegionDetectionLog>>()
+                val perPageProbeModels = LinkedHashMap<Int, MutableList<String>>()
+                val perPageLangIdReports = LinkedHashMap<Int, MutableList<TextBlockLanguageReport>>()
+                val perPageDetected = LinkedHashMap<Int, List<OcrDetectedScript>>()
                 val allDetectedScripts = mutableListOf<OcrDetectedScript>()
                 val uncertainPages = mutableListOf<Int>()
                 val uncertaintyReasons = mutableListOf<String>()
@@ -347,6 +357,8 @@ class OcrPdfOperation(
                     lockedModelCodes.add(OcrLanguageCatalog.OSD_MODEL.code)
                     modelManager.markModelsInUse(request.requestId, lockedModelCodes)
 
+                    // Re-read verified installed models after OSD lock barrier so cold-start downloads are visible immediately
+                    installedCodesSnapshot = modelManager.installedModelCodes()
                     val installedCodes = installedCodesSnapshot
                     val docEmbeddedScripts = if (embeddedTextSample.isNotBlank()) {
                         OcrAutoDetectionPipeline.detectScriptsFromUnicodeText(
@@ -356,8 +368,17 @@ class OcrPdfOperation(
                     } else {
                         emptyList()
                     }
+                    val docEmbeddedLangId = if (embeddedTextSample.isNotBlank() && textLanguageIdentifier.isAvailableOffline) {
+                        val blocks = OcrTextLanguageAnalyzer.splitIndependentTextBlocks(embeddedTextSample.toString())
+                        OcrTextLanguageAnalyzer.analyzeBlocks(
+                            blocks = blocks,
+                            identifier = textLanguageIdentifier,
+                            regionLabelPrefix = "langid_doc_embedded"
+                        )
+                    } else {
+                        null
+                    }
 
-                    val perPageDetected = LinkedHashMap<Int, List<OcrDetectedScript>>()
                     var fatalOsdEngineError: String? = null
 
                     pagesNeedingOcr.forEachIndexed { idx, pageIndex ->
@@ -383,6 +404,20 @@ class OcrPdfOperation(
                             )
                         } else {
                             emptyList()
+                        }
+                        val pageEmbeddedLangId = if (analysis.hasMeaningfulEmbeddedText && textLanguageIdentifier.isAvailableOffline) {
+                            val blocks = OcrTextLanguageAnalyzer.splitIndependentTextBlocks(analysis.embeddedFullText)
+                            OcrTextLanguageAnalyzer.analyzeBlocks(
+                                blocks = blocks,
+                                identifier = textLanguageIdentifier,
+                                regionLabelPrefix = "langid_p${pageIndex + 1}"
+                            )
+                        } else {
+                            null
+                        }
+                        if (pageEmbeddedLangId != null && pageEmbeddedLangId.blockReports.isNotEmpty()) {
+                            perPageLangIdReports.getOrPut(pageIndex) { mutableListOf() }
+                                .addAll(pageEmbeddedLangId.blockReports)
                         }
 
                         val detectedFromImage = mutableListOf<OcrDetectedScript>()
@@ -427,6 +462,12 @@ class OcrPdfOperation(
                                             fatalOsdEngineError = det.uncertaintyReason
                                         }
                                         detectedFromImage.addAll(det.detectedScripts)
+                                        if (det.regionLogs.isNotEmpty()) {
+                                            perPageRegionLogs.getOrPut(pageIndex) { mutableListOf() }.addAll(det.regionLogs)
+                                        }
+                                        if (det.probeModelsAttempted.isNotEmpty()) {
+                                            perPageProbeModels.getOrPut(pageIndex) { mutableListOf() }.addAll(det.probeModelsAttempted)
+                                        }
                                         val recommendedRot = resolveRecommendedRotation(det)
                                         if (recommendedRot != 0) {
                                             perRegionOrientationRotation[region.regionId] = recommendedRot
@@ -489,6 +530,12 @@ class OcrPdfOperation(
                                             fatalOsdEngineError = det.uncertaintyReason
                                         }
                                         detectedFromImage.addAll(det.detectedScripts)
+                                        if (det.regionLogs.isNotEmpty()) {
+                                            perPageRegionLogs.getOrPut(pageIndex) { mutableListOf() }.addAll(det.regionLogs)
+                                        }
+                                        if (det.probeModelsAttempted.isNotEmpty()) {
+                                            perPageProbeModels.getOrPut(pageIndex) { mutableListOf() }.addAll(det.probeModelsAttempted)
+                                        }
                                         val recommendedRot = resolveRecommendedRotation(det)
                                         if (recommendedRot != 0 && det.orientationConfidence >= bestOrientationConf) {
                                             bestOrientationDeg = recommendedRot
@@ -497,10 +544,8 @@ class OcrPdfOperation(
                                         if (det.detectedScripts.isEmpty() && regionUncertaintyReason == null) {
                                             regionUncertaintyReason = det.uncertaintyReason
                                         }
-                                        // Stop scanning extra OSD strips once a confident script detection is obtained
-                                        if (det.hasConfidentDetection) {
-                                            break
-                                        }
+                                        // Do NOT break on the first confident strip: scan all selected strips
+                                        // (top, middle, bottom) so mixed-script tall pages discover every script.
                                     } finally {
                                         if (ownsStrip && !stripBitmap.isRecycled) {
                                             stripBitmap.recycle()
@@ -525,11 +570,11 @@ class OcrPdfOperation(
                             )
                         }
 
-                        val combinedForPage = (detectedFromImage + pageEmbeddedScripts)
-                            .groupBy { it.scriptName }
-                            .values
-                            .map { g -> g.maxBy { it.confidence } }
-                            .sortedByDescending { it.confidence }
+                        val combinedForPage = OcrAutoDetectionPipeline.mergeScriptAndLanguageEvidence(
+                            osdScripts = detectedFromImage,
+                            unicodeScripts = pageEmbeddedScripts,
+                            languageIdScripts = pageEmbeddedLangId?.detectedScripts.orEmpty()
+                        )
 
                         if (combinedForPage.isNotEmpty()) {
                             perPageDetected[pageIndex] = combinedForPage
@@ -540,14 +585,19 @@ class OcrPdfOperation(
                         }
                     }
 
-                    // Aggregate confident document-level scripts
-                    val mergedDocScripts = (allDetectedScripts + docEmbeddedScripts)
-                        .groupBy { it.scriptName }
-                        .values
-                        .map { g -> g.maxBy { it.confidence } }
-                        .sortedByDescending { it.confidence }
+                    // Aggregate confident document-level scripts (combining OSD + Unicode + per-block ML Kit language ID)
+                    val mergedDocScripts = OcrAutoDetectionPipeline.mergeScriptAndLanguageEvidence(
+                        osdScripts = allDetectedScripts,
+                        unicodeScripts = docEmbeddedScripts,
+                        languageIdScripts = docEmbeddedLangId?.detectedScripts.orEmpty()
+                    )
 
                     if (mergedDocScripts.isEmpty()) {
+                        logger.warn(
+                            "OcrPdfOperation",
+                            "Auto-detect uncertain across ${pagesNeedingOcr.size} page(s); installed=$installedCodes; " +
+                                "reasons=${uncertaintyReasons.distinct()}"
+                        )
                         return@withContext RawOperationOutput.Failed(
                             ProcessingError.OcrDetectionUncertain(
                                 userMessage = uncertaintyReasons.firstOrNull()
@@ -1039,6 +1089,21 @@ class OcrPdfOperation(
                             "words=${rawRecognizedWords.size} embedded=$embeddedOnPage conf=${pageAvgConf?.roundToInt()}"
                     )
 
+                    if (wordsToEmbed.isNotEmpty() && textLanguageIdentifier.isAvailableOffline) {
+                        val recognizedBlocks = OcrTextLanguageAnalyzer.splitIndependentTextBlocks(
+                            OcrMixedContentMerger.buildLinesFromWords(wordsToEmbed).joinToString("\n") { it.text }
+                        )
+                        val recLangSummary = OcrTextLanguageAnalyzer.analyzeBlocks(
+                            blocks = recognizedBlocks,
+                            identifier = textLanguageIdentifier,
+                            regionLabelPrefix = "langid_ocr_p${pageIndex + 1}"
+                        )
+                        if (recLangSummary.blockReports.isNotEmpty()) {
+                            perPageLangIdReports.getOrPut(pageIndex) { mutableListOf() }
+                                .addAll(recLangSummary.blockReports)
+                        }
+                    }
+
                     perPageDiagnostics.add(
                         OcrPageDiagnostics(
                             pageIndex = pageIndex,
@@ -1066,7 +1131,14 @@ class OcrPdfOperation(
                             perPassWordCounts = pagePassWordCounts,
                             perPassMeanConfidences = pagePassMeanConfs,
                             tesseractInitSucceeded = pageInitSucceeded,
-                            failureCategory = pageFailureCategory
+                            failureCategory = pageFailureCategory,
+                            autoDetectionRegionLogs = perPageRegionLogs[pageIndex].orEmpty(),
+                            textLanguageBlockReports = perPageLangIdReports[pageIndex].orEmpty(),
+                            probeModelsAttempted = perPageProbeModels[pageIndex].orEmpty().distinct(),
+                            detectedScriptsSummary = perPageDetected[pageIndex].orEmpty().map { d ->
+                                if (d.suggestedLanguageCode != null) "${d.scriptName}(${d.suggestedLanguageCode})" else d.scriptName
+                            },
+                            failureReason = pageFailureReason
                         )
                     )
                 }
@@ -1143,7 +1215,21 @@ class OcrPdfOperation(
                     perPageDiagnostics = perPageDiagnostics,
                     selectedLanguageCodes = spec.manualLanguageCodes,
                     installedModelCodes = installedCodesSnapshot,
-                    tessdataDirectoryPath = tessdataParentPath
+                    tessdataDirectoryPath = tessdataParentPath,
+                    textLanguageIdentifierUsed = if (textLanguageIdentifier.isAvailableOffline) {
+                        textLanguageIdentifier.identifierName
+                    } else {
+                        null
+                    },
+                    autoDetectionDiagnosticsNote = if (spec.languageMode == OcrLanguageMode.AUTO_DETECT) {
+                        val scriptSummary = mergedDetected.joinToString(", ") { d ->
+                            if (d.suggestedLanguageCode != null) "${d.scriptName}/${d.suggestedLanguageCode}" else d.scriptName
+                        }.ifBlank { "none" }
+                        val probesUsed = perPageProbeModels.values.flatten().distinct()
+                        "scripts=[$scriptSummary]; models=${finalModels.map { it.code }}; probes=$probesUsed"
+                    } else {
+                        null
+                    }
                 )
 
                 val requireSearchableText = totalRecognizedWords > 0 || embeddedPreservedPages > 0
@@ -1380,9 +1466,9 @@ class OcrPdfOperation(
     }
 
     private fun selectOsdStrips(plan: OcrPageResolutionPlan): List<com.example.foliodesk.core.shared.ocr.OcrStripTileSpec> {
-        if (plan.strips.size <= 2) return plan.strips
+        if (plan.strips.size <= 3) return plan.strips
         val midIdx = plan.strips.size / 2
-        return listOf(plan.strips.first(), plan.strips[midIdx])
+        return listOf(plan.strips.first(), plan.strips[midIdx], plan.strips.last())
     }
 
     private fun buildFallbackSpec(

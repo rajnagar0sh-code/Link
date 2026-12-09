@@ -214,6 +214,17 @@ data class OcrScriptDetectionRequest(
     val installedModelCodes: Set<String> = emptySet()
 )
 
+data class OcrRegionDetectionLog(
+    val regionLabel: String,
+    val rawOsdOutput: String? = null,
+    val orientationDegrees: Int = 0,
+    val rotateDegrees: Int = 0,
+    val orientationConfidence: Float = 0f,
+    val detectedScriptName: String? = null,
+    val scriptConfidence: Float? = null,
+    val source: String = "osd"
+)
+
 data class OcrPageScriptDetection(
     val pageIndex: Int,
     val detectedScripts: List<OcrDetectedScript>,
@@ -224,7 +235,10 @@ data class OcrPageScriptDetection(
     val orientationConfidence: Float = 0f,
     val failureCategory: OcrFailureCategory = OcrFailureCategory.NONE,
     val rawOsdOutput: String? = null,
-    val osdInitSucceeded: Boolean? = null
+    val osdInitSucceeded: Boolean? = null,
+    val regionLogs: List<OcrRegionDetectionLog> = emptyList(),
+    val probeModelsAttempted: List<String> = emptyList(),
+    val probeWordCounts: Map<String, Int> = emptyMap()
 ) {
     val hasConfidentDetection: Boolean
         get() = !isUncertain && detectedScripts.isNotEmpty()
@@ -311,7 +325,12 @@ data class OcrPageDiagnostics(
     val perPassWordCounts: List<Int> = emptyList(),
     val perPassMeanConfidences: List<Float?> = emptyList(),
     val tesseractInitSucceeded: Boolean? = null,
-    val failureCategory: OcrFailureCategory = OcrFailureCategory.NONE
+    val failureCategory: OcrFailureCategory = OcrFailureCategory.NONE,
+    val autoDetectionRegionLogs: List<OcrRegionDetectionLog> = emptyList(),
+    val textLanguageBlockReports: List<TextBlockLanguageReport> = emptyList(),
+    val probeModelsAttempted: List<String> = emptyList(),
+    val detectedScriptsSummary: List<String> = emptyList(),
+    val failureReason: String? = null
 )
 
 data class OcrJobSummary(
@@ -341,5 +360,7 @@ data class OcrJobSummary(
     val perPageDiagnostics: List<OcrPageDiagnostics> = emptyList(),
     val selectedLanguageCodes: List<String> = emptyList(),
     val installedModelCodes: Set<String> = emptySet(),
-    val tessdataDirectoryPath: String? = null
+    val tessdataDirectoryPath: String? = null,
+    val textLanguageIdentifierUsed: String? = null,
+    val autoDetectionDiagnosticsNote: String? = null
 )
