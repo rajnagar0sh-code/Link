@@ -648,6 +648,120 @@ class OcrPdfOperation(
                     for (pageIndex in pagesNeedingOcr) {
                         perPagePlannedModels[pageIndex] = manualModels
                     }
+                    // Lightweight orientation safety probe in Manual mode when OSD is already available
+                    // locally (never blocks or forces OSD download when absent).
+                    val canProbeOrientationLocally = !ocrEngine.requiresOsdModelForAutoDetect ||
+                        modelManager.isInstalled(OcrLanguageCatalog.OSD_MODEL)
+                    if (canProbeOrientationLocally) {
+                        val manualInstalledCodes = modelManager.installedModelCodes()
+                        for (pageIndex in pagesNeedingOcr) {
+                            currentCoroutineContext().ensureActive()
+                            val analysis = pageAnalyses[pageIndex]
+                            val canonical = pageCanonicalGeometries[pageIndex]
+                            val rasterInspection = pageRasterInspections[pageIndex]
+                            val resPlan = pageResolutionPlans[pageIndex]
+                            val isMixedPage = analysis.classification == OcrPageContentClassification.MIXED_CONTENT &&
+                                !spec.forceReOcrEmbeddedPages &&
+                                !analysis.requiresFullPageFallback &&
+                                analysis.candidateImageRegions.isNotEmpty()
+                            if (isMixedPage) continue
+
+                            val directFullBmp = if (resPlan.strategy == OcrSourceResolutionStrategy.DIRECT_FULL_PAGE_IMAGE ||
+                                resPlan.strategy == OcrSourceResolutionStrategy.STRIP_TILED_DIRECT_IMAGE
+                            ) {
+                                sourceExtractor.extractDirectFullPageBitmap(doc.getPage(pageIndex), rasterInspection)
+                            } else {
+                                null
+                            }
+                            try {
+                                var bestOrientationDeg = 0
+                                var bestOrientationConf = 0f
+                                val probeStrip = selectOsdStrips(resPlan).firstOrNull()
+                                if (probeStrip != null) {
+                                    val stripBitmap = if (directFullBmp != null) {
+                                        sourceExtractor.sliceStripFromBitmap(directFullBmp, probeStrip)
+                                    } else {
+                                        sourceExtractor.renderStripFromPdf(
+                                            inputFile = inputFile,
+                                            pdfBoxRenderer = pdfBoxRenderer,
+                                            pageIndex = pageIndex,
+                                            canonical = canonical,
+                                            plan = resPlan,
+                                            strip = probeStrip
+                                        )
+                                    }
+                                    if (stripBitmap != null) {
+                                        val ownsStrip = stripBitmap !== directFullBmp
+                                        try {
+                                            val det = ocrEngine.detectPageScripts(
+                                                OcrScriptDetectionRequest(
+                                                    pageIndex = pageIndex,
+                                                    tessdataParentPath = tessdataParentPath,
+                                                    imageHandle = AndroidBitmapOcrImageHandle(stripBitmap),
+                                                    installedModelCodes = manualInstalledCodes
+                                                )
+                                            )
+                                            val recommendedRot = resolveRecommendedRotation(det)
+                                            if (recommendedRot != 0 && det.orientationConfidence >= bestOrientationConf) {
+                                                bestOrientationDeg = recommendedRot
+                                                bestOrientationConf = det.orientationConfidence
+                                            }
+                                        } finally {
+                                            if (ownsStrip && !stripBitmap.isRecycled) {
+                                                stripBitmap.recycle()
+                                            }
+                                        }
+                                    }
+                                }
+                                if (bestOrientationDeg != 0) {
+                                    perPageOrientationRotation[pageIndex] = bestOrientationDeg
+                                }
+                            } finally {
+                                if (directFullBmp != null && !directFullBmp.isRecycled) {
+                                    directFullBmp.recycle()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Sideways raster orientation safety gate (Phase 3.3.1):
+                // Standard PDF /Rotate pages (where raster pixels are already upright after /Rotate)
+                // have osdRotation == 0 and proceed normally. Sideways 90°/270° raster scans whose
+                // OCR-to-PDF text-layer transform cannot be verified safely are refused honestly
+                // without publishing a broken searchable PDF or modifying the original document.
+                val firstSidewaysPage = pagesNeedingOcr.firstOrNull { pIdx ->
+                    val pageRot = perPageOrientationRotation[pIdx] ?: 0
+                    val regionSideways = pageAnalyses[pIdx].candidateImageRegions.any { reg ->
+                        val rRot = perRegionOrientationRotation[reg.regionId] ?: 0
+                        rRot == 90 || rRot == 270
+                    }
+                    pageRot == 90 || pageRot == 270 || regionSideways
+                }
+                if (firstSidewaysPage != null) {
+                    val detectedSidewaysDeg = perPageOrientationRotation[firstSidewaysPage]
+                        ?.takeIf { it == 90 || it == 270 }
+                        ?: pageAnalyses[firstSidewaysPage].candidateImageRegions
+                            .mapNotNull { perRegionOrientationRotation[it.regionId] }
+                            .firstOrNull { it == 90 || it == 270 }
+                        ?: 90
+                    val pdfPageRot = pageCanonicalGeometries[firstSidewaysPage].normalizedRotation
+                    logger.warn(
+                        "OcrPdfOperation",
+                        "OCR aborted at stage=orientation_safety_gate: " +
+                            "category=${OcrFailureCategory.ROTATED_RASTER_COORDINATE_UNVERIFIED} " +
+                            "page=${firstSidewaysPage + 1}/$pageCount " +
+                            "detectedRasterOrientationDeg=$detectedSidewaysDeg pdfPageRotationDeg=$pdfPageRot"
+                    )
+                    fileIo.deleteSafely(outputTargetFile)
+                    return@withContext RawOperationOutput.Failed(
+                        ProcessingError.ExecutionFailure(
+                            userMessage = "Sideways scanned text was detected on page ${firstSidewaysPage + 1}. " +
+                                "OCR for this scan orientation could not be verified safely. " +
+                                "Your original PDF has not been changed.",
+                            code = OcrFailureCategory.ROTATED_RASTER_COORDINATE_UNVERIFIED.name
+                        )
+                    )
                 }
 
                 // Allocate output target only once all pre-checks & model consents have passed
@@ -977,9 +1091,15 @@ class OcrPdfOperation(
 
                     if (pageFailureReason != null) {
                         fileIo.deleteSafely(outputTargetFile)
+                        val failureMessage = if (pageFailureCategory == OcrFailureCategory.TEXT_LAYER_EMBEDDING_FAILED) {
+                            "$pageFailureReason Your original PDF has not been changed."
+                        } else {
+                            "OCR failed on page ${pageIndex + 1}: $pageFailureReason"
+                        }
                         return@withContext RawOperationOutput.Failed(
                             ProcessingError.ExecutionFailure(
-                                "OCR failed on page ${pageIndex + 1}: $pageFailureReason"
+                                userMessage = failureMessage,
+                                code = pageFailureCategory?.name ?: "EXECUTION_FAILURE"
                             )
                         )
                     }
@@ -1006,12 +1126,36 @@ class OcrPdfOperation(
 
                     val wordsToEmbed = mergeResult.newOcrWordsToEmbed
                     var embeddedOnPage = 0
+                    var pageEmbeddingReport: com.example.foliodesk.core.shared.ocr.TextLayerEmbeddingReport? = null
                     var pageAvgConf: Float? = null
                     var pageIsBlank = false
                     var pageHadZeroWordsDespiteContent = false
                     var pageLowConfWarning = false
 
                     if (wordsToEmbed.isEmpty()) {
+                        val invalidGeometryRecognizedCount = rawRecognizedWords.count { !it.boundingBox.isValid }
+                        if (rawRecognizedWords.isNotEmpty() && mergeResult.duplicateEmbeddedWordsSkipped == 0 && invalidGeometryRecognizedCount > 0) {
+                            pageFailureCategory = OcrFailureCategory.TEXT_LAYER_EMBEDDING_FAILED
+                            logger.warn(
+                                "OcrPdfOperation",
+                                "OCR aborted at stage=text_layer_embedding: " +
+                                    "category=${OcrFailureCategory.TEXT_LAYER_EMBEDDING_FAILED} " +
+                                    "page=${pageIndex + 1}/$pageCount " +
+                                    "received=${rawRecognizedWords.size} " +
+                                    "written=0 " +
+                                    "skipped=0 " +
+                                    "unsupportedGlyphs=0 " +
+                                    "invalidGeometry=$invalidGeometryRecognizedCount " +
+                                    "writeFailures=0"
+                            )
+                            fileIo.deleteSafely(outputTargetFile)
+                            return@withContext RawOperationOutput.Failed(
+                                ProcessingError.ExecutionFailure(
+                                    userMessage = "Text-layer embedding failed on page ${pageIndex + 1}: recognized word coordinates were invalid ($invalidGeometryRecognizedCount word(s) rejected). Your original PDF has not been changed.",
+                                    code = OcrFailureCategory.TEXT_LAYER_EMBEDDING_FAILED.name
+                                )
+                            )
+                        }
                         if (!isMixedRegionPage) {
                             if (pageHasVisibleTextContent) {
                                 pageHadZeroWordsDespiteContent = true
@@ -1059,20 +1203,58 @@ class OcrPdfOperation(
                             perPassMeanConfidences = pagePassMeanConfs,
                             tesseractInitSucceeded = pageInitSucceeded
                         )
-                        embeddedOnPage = textLayerWriter.embedInvisibleTextLayer(
+                        val embeddingReport = textLayerWriter.embedInvisibleTextLayerWithReport(
                             document = doc,
                             page = doc.getPage(pageIndex),
                             pageResult = pageResultToEmbed,
                             fontBundle = fontBundle
                         )
+                        pageEmbeddingReport = embeddingReport
+                        embeddedOnPage = embeddingReport.wordsSuccessfullyWritten
+
+                        if (embeddingReport.hasSignificantEmbeddingFailure) {
+                            pageFailureCategory = OcrFailureCategory.TEXT_LAYER_EMBEDDING_FAILED
+                            logger.warn(
+                                "OcrPdfOperation",
+                                "OCR aborted at stage=text_layer_embedding: " +
+                                    "category=${OcrFailureCategory.TEXT_LAYER_EMBEDDING_FAILED} " +
+                                    "page=${pageIndex + 1}/$pageCount " +
+                                    "received=${embeddingReport.candidateWordsReceived} " +
+                                    "written=${embeddingReport.wordsSuccessfullyWritten} " +
+                                    "skipped=${embeddingReport.wordsSkipped} " +
+                                    "unsupportedGlyphs=${embeddingReport.wordsRejectedUnsupportedGlyphs} " +
+                                    "invalidGeometry=${embeddingReport.wordsRejectedInvalidGeometry} " +
+                                    "writeFailures=${embeddingReport.textMatrixOrWriteFailures}"
+                            )
+                            fileIo.deleteSafely(outputTargetFile)
+                            val detailCause = when {
+                                embeddingReport.textMatrixOrWriteFailures > 0 ->
+                                    "PDF text-layer write errors occurred (${embeddingReport.textMatrixOrWriteFailures} word(s) failed)."
+                                embeddingReport.wordsRejectedUnsupportedGlyphs > 0 ->
+                                    "recognized glyphs could not be encoded into the searchable PDF font (${embeddingReport.wordsRejectedUnsupportedGlyphs} word(s) unsupported)."
+                                embeddingReport.wordsRejectedInvalidGeometry > 0 ->
+                                    "recognized word coordinates were invalid (${embeddingReport.wordsRejectedInvalidGeometry} word(s) rejected)."
+                                else ->
+                                    "recognized text could not be written (${embeddingReport.wordsSuccessfullyWritten} of ${embeddingReport.candidateWordsReceived} word(s) embedded)."
+                            }
+                            return@withContext RawOperationOutput.Failed(
+                                ProcessingError.ExecutionFailure(
+                                    userMessage = "Text-layer embedding failed on page ${pageIndex + 1}: $detailCause Your original PDF has not been changed.",
+                                    code = OcrFailureCategory.TEXT_LAYER_EMBEDDING_FAILED.name
+                                )
+                            )
+                        }
+
                         totalRecognizedWords += embeddedOnPage
                         pageResultToEmbed.averageConfidence?.let { pageConfidences.add(it) }
 
-                        val pageOcrTokens = wordsToEmbed
-                            .map { it.text.trim() }
-                            .filter { token -> token.length >= 2 && token.none { it.isISOControl() } && token.any { it.isLetterOrDigit() } }
-                            .distinct()
-                            .take(3)
+                        val pageOcrTokens = embeddingReport.embeddedVerificationTokens.ifEmpty {
+                            wordsToEmbed
+                                .map { it.text.trim() }
+                                .filter { token -> token.length >= 2 && token.none { it.isISOControl() } && token.any { it.isLetterOrDigit() } }
+                                .distinct()
+                                .take(3)
+                        }
                         if (pageOcrTokens.isNotEmpty()) {
                             if (verificationSampleTokens.size < 10) {
                                 verificationSampleTokens.add(pageOcrTokens.first())
@@ -1086,7 +1268,11 @@ class OcrPdfOperation(
                         "Page ${pageIndex + 1}/$pageCount: strategy=${resPlan.strategy} input=${pageInputWidthPx}x${pageInputHeightPx} " +
                             "dpi=${resPlan.effectiveDpi.roundToInt()} strips=$pageStripCount pdfRot=${canonical.normalizedRotation} " +
                             "osdRot=$pageAppliedRotationDeg models=${modelsForPage.map { it.code }} " +
-                            "words=${rawRecognizedWords.size} embedded=$embeddedOnPage conf=${pageAvgConf?.roundToInt()}"
+                            "words=${rawRecognizedWords.size} embedded=$embeddedOnPage " +
+                            "embedReport=[recv=${pageEmbeddingReport?.candidateWordsReceived ?: 0},written=${pageEmbeddingReport?.wordsSuccessfullyWritten ?: 0}," +
+                            "skip=${pageEmbeddingReport?.wordsSkipped ?: 0},glyphRej=${pageEmbeddingReport?.wordsRejectedUnsupportedGlyphs ?: 0}," +
+                            "geomRej=${pageEmbeddingReport?.wordsRejectedInvalidGeometry ?: 0},writeFail=${pageEmbeddingReport?.textMatrixOrWriteFailures ?: 0}," +
+                            "validPos=${pageEmbeddingReport?.wordsWithValidEmbeddedPositions ?: 0}] conf=${pageAvgConf?.roundToInt()}"
                     )
 
                     if (wordsToEmbed.isNotEmpty() && textLanguageIdentifier.isAvailableOffline) {
@@ -1118,6 +1304,7 @@ class OcrPdfOperation(
                             duplicateEmbeddedWordsSkipped = mergeResult.duplicateEmbeddedWordsSkipped,
                             averageConfidence = pageAvgConf,
                             appliedOrientationCorrectionDegrees = pageAppliedRotationDeg,
+                            detectedRasterOrientationDegrees = pageAppliedRotationDeg,
                             hadZeroWordsDespiteVisibleContent = pageHadZeroWordsDespiteContent,
                             lowConfidenceWarning = pageLowConfWarning,
                             pdfPageRotationDegrees = canonical.normalizedRotation,
@@ -1138,6 +1325,7 @@ class OcrPdfOperation(
                             detectedScriptsSummary = perPageDetected[pageIndex].orEmpty().map { d ->
                                 if (d.suggestedLanguageCode != null) "${d.scriptName}(${d.suggestedLanguageCode})" else d.scriptName
                             },
+                            embeddingReport = pageEmbeddingReport,
                             failureReason = pageFailureReason
                         )
                     )
@@ -1445,6 +1633,10 @@ class OcrPdfOperation(
                 }
             }
 
+            val rawNonBlankReturnedCount = passWordLists.sumOf { list -> list.count { it.text.isNotBlank() } }
+            val invalidGeometryReturnedCount = passWordLists.sumOf { list ->
+                list.count { it.text.isNotBlank() && !it.boundingBox.isValid }
+            }
             val deduped: OcrPageResult = OcrAutoDetectionPipeline.deduplicateAndMergeWords(
                 pageIndex = pageIndex,
                 passWordLists = passWordLists,
@@ -1459,6 +1651,22 @@ class OcrPdfOperation(
                 perPassMeanConfidences = collectedPassConfs,
                 tesseractInitSucceeded = initSucceeded
             )
+            if (deduped.words.isEmpty() && rawNonBlankReturnedCount > 0 && invalidGeometryReturnedCount > 0) {
+                logger.warn(
+                    "OcrPdfOperation",
+                    "OCR aborted at stage=text_layer_embedding: " +
+                        "category=${OcrFailureCategory.TEXT_LAYER_EMBEDDING_FAILED} " +
+                        "page=${pageIndex + 1} " +
+                        "received=$rawNonBlankReturnedCount " +
+                        "written=0 " +
+                        "invalidGeometry=$invalidGeometryReturnedCount"
+                )
+                return OcrProcessingResult.Failure(
+                    reason = "Text-layer embedding failed on page ${pageIndex + 1}: recognized word coordinates were invalid ($invalidGeometryReturnedCount word(s) rejected).",
+                    recoverable = false,
+                    failureCategory = OcrFailureCategory.TEXT_LAYER_EMBEDDING_FAILED
+                )
+            }
             OcrProcessingResult.Success(deduped)
         } finally {
             rotatedPrepared.recycleIfOwned()

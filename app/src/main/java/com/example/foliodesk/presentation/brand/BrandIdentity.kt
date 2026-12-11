@@ -7,7 +7,7 @@ package com.example.foliodesk.presentation.brand
 object BrandIdentity {
     const val PRODUCT_NAME = "Project P"
     const val PRODUCT_SUBTITLE = "PDF & Document Studio"
-    const val RELEASE_PHASE = "Phase 3.3"
+    const val RELEASE_PHASE = "Phase 3.3.1"
     const val ARCHITECTURE_TARGET = "Android Native · KMP-Ready Shared Core"
-    const val VERSION_LABEL = "0.3.3-dev"
+    const val VERSION_LABEL = "0.3.3.1-dev"
 }

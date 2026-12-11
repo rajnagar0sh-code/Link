@@ -26,6 +26,7 @@ import com.example.foliodesk.core.shared.domain.model.ToolCategory
 import com.example.foliodesk.core.shared.domain.model.ToolLayoutMode
 import com.example.foliodesk.core.shared.domain.viewer.PdfFitMode
 import com.example.foliodesk.core.shared.domain.viewer.PdfPanOffset
+import com.example.foliodesk.core.shared.domain.viewer.PdfViewportCalculator
 import com.example.foliodesk.di.WorkspaceContainer
 import com.example.foliodesk.platform.android.pdf.PdfRenameResult
 import com.example.foliodesk.platform.android.pdf.PdfSearchState
@@ -204,12 +205,17 @@ class Phase21ViewerAndWorkspaceRobolectricTest {
         assertEquals(2.1f, onPage2.zoomScale, 0.02f)
         assertEquals(PdfPanOffset.Zero, onPage2.panOffset)
 
-        // 5. Fit Width & Fit Page controls
+        // 5. Fit Width & Fit Page controls (Phase 3.3.1: layout-aware Fit Width without 1.35x fallback)
         composeRule.onNodeWithTag("viewer_fit_width_button").performClick()
         composeRule.waitForIdle()
         val afterFitWidth = viewModel.uiState.value as PdfViewerUiState.Ready
         assertEquals(PdfFitMode.FIT_WIDTH, afterFitWidth.fitMode)
-        assertTrue(afterFitWidth.zoomScale > 1.0f)
+        val expectedFitWidth = PdfViewportCalculator.calculateFitWidthTarget(
+            metrics = viewModel.buildLayoutMetrics(afterFitWidth),
+            focusPageIndex = afterFitWidth.currentPageIndex
+        )
+        assertEquals(expectedFitWidth.zoomScale, afterFitWidth.zoomScale, 0.02f)
+        assertEquals(expectedFitWidth.scaledContentWidthPx, expectedFitWidth.usableWidthPx, expectedFitWidth.usableWidthPx * 0.01f + 1f)
 
         composeRule.onNodeWithTag("viewer_fit_page_button").performClick()
         composeRule.waitForIdle()

@@ -295,9 +295,35 @@ data class OcrDocumentInspection(
 }
 
 /**
+ * Structured per-page report returned by invisible searchable text-layer embedding.
+ * Counts are privacy-safe for diagnostic logging; [embeddedVerificationTokens] is used strictly
+ * for in-process post-save verification and must never be written to logs.
+ */
+data class TextLayerEmbeddingReport(
+    val pageIndex: Int,
+    val candidateWordsReceived: Int,
+    val wordsSuccessfullyWritten: Int,
+    val wordsSkipped: Int = 0,
+    val wordsRejectedUnsupportedGlyphs: Int = 0,
+    val wordsRejectedInvalidGeometry: Int = 0,
+    val textMatrixOrWriteFailures: Int = 0,
+    val wordsWithValidEmbeddedPositions: Int = wordsSuccessfullyWritten,
+    val embeddedVerificationTokens: List<String> = emptyList()
+) {
+    val totalRejectedOrFailed: Int
+        get() = wordsSkipped + wordsRejectedUnsupportedGlyphs + wordsRejectedInvalidGeometry + textMatrixOrWriteFailures
+
+    val hasSignificantEmbeddingFailure: Boolean
+        get() = candidateWordsReceived > 0 && (
+            wordsSuccessfullyWritten == 0 ||
+                (candidateWordsReceived >= 3 && wordsSuccessfullyWritten * 2 < candidateWordsReceived)
+            )
+}
+
+/**
  * Per-page diagnostic telemetry distinguishing genuinely blank pages from OCR-required pages
  * that yielded zero recognized words, low-confidence output, resolution strategy, rotation
- * pipeline details, and Tesseract pass diagnostics.
+ * pipeline details, structured text-layer embedding counts, and Tesseract pass diagnostics.
  */
 data class OcrPageDiagnostics(
     val pageIndex: Int,
@@ -312,6 +338,7 @@ data class OcrPageDiagnostics(
     val duplicateEmbeddedWordsSkipped: Int = 0,
     val averageConfidence: Float? = null,
     val appliedOrientationCorrectionDegrees: Int = 0,
+    val detectedRasterOrientationDegrees: Int = 0,
     val hadZeroWordsDespiteVisibleContent: Boolean = false,
     val lowConfidenceWarning: Boolean = false,
     val pdfPageRotationDegrees: Int = 0,
@@ -330,6 +357,7 @@ data class OcrPageDiagnostics(
     val textLanguageBlockReports: List<TextBlockLanguageReport> = emptyList(),
     val probeModelsAttempted: List<String> = emptyList(),
     val detectedScriptsSummary: List<String> = emptyList(),
+    val embeddingReport: TextLayerEmbeddingReport? = null,
     val failureReason: String? = null
 )
 

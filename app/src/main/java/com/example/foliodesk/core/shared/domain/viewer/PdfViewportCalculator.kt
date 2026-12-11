@@ -33,6 +33,19 @@ data class PdfPanBounds(
     val scaledPageHeightPx: Float
 )
 
+/**
+ * Exact layout-aware Fit Width target computed from real viewport, layout paddings,
+ * active page/spread geometries, and optional scrubber safe inset.
+ */
+data class PdfFitWidthTarget(
+    val zoomScale: Float,
+    val panOffset: PdfPanOffset,
+    val usableWidthPx: Float,
+    val baseContentWidthPx: Float,
+    val scaledContentWidthPx: Float,
+    val scaledContentHeightPx: Float
+)
+
 data class PdfViewportRect(
     val leftPx: Float,
     val topPx: Float,
@@ -137,7 +150,10 @@ object PdfViewportCalculator {
     }
 
     /**
-     * Computes the zoom scale required to fit the page width comfortably across the viewport.
+     * Computes the exact zoom scale required to fit the page width into the usable viewport width.
+     *
+     * Never applies an arbitrary reading magnification (such as 1.35x): if the page already fills
+     * the usable width at 1.0x, Fit Width remains at 1.0x.
      */
     fun calculateFitWidthZoom(
         viewportWidthPx: Float,
@@ -153,16 +169,188 @@ object PdfViewportCalculator {
             pageWidthPts = pageWidthPts,
             pageHeightPts = pageHeightPts
         )
-        if (baseW <= 0f) return 1.25f
+        if (baseW <= 0.5f) return DEFAULT_ZOOM
         val ratio = safeViewportW / baseW
-        return if (ratio > 1.04f) {
-            clampZoom(ratio)
-        } else {
-            // When the page already touches horizontal edges at Fit Page, Fit Width provides a
-            // comfortable 135% reading zoom with full 2D scrolling.
-            1.35f
+        return if (ratio <= 1.001f) DEFAULT_ZOOM else clampZoom(ratio)
+    }
+
+    /**
+     * Computes the exact layout-aware Fit Width zoom scale and aligned pan offset using the
+     * unified [PdfLayoutMetrics] geometry authority shared with [PdfFocalZoomMath] and the
+     * Compose layout stages.
+     *
+     * Rules across all four layout modes:
+     * - [com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.SINGLE_PAGE]:
+     *   Fits the active page's visual width into `viewportW - 2 * singlePagePaddingPx` (minus any
+     *   optional scrubber inset). If already filling width at 1.0x, stays at 1.0x. Top-aligns
+     *   vertically when the scaled height exceeds the padded inner height.
+     * - [com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.CONTINUOUS_VERTICAL]:
+     *   At 1.0x, pages already span `viewportW - 2 * verticalPaddingPx`. Stays at 1.0x without
+     *   arbitrary magnification or horizontal edge clipping.
+     * - [com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.CONTINUOUS_HORIZONTAL]:
+     *   Fits the active page's rendered width into `viewportW - 2 * horizontalPaddingPx`, top-aligning
+     *   along the vertical cross-axis when the scaled page height exceeds the padded height.
+     * - [com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.TWO_PAGE_SPREAD]:
+     *   Uses the active spread row's real page geometries (handling paired spreads with mixed aspect
+     *   ratios, single cover page, and lone trailing page). Paired rows already fill the usable
+     *   spread width at 1.0x and remain at 1.0x; lone cover/trailing pages scale cleanly to fill
+     *   the usable spread width without clipping.
+     */
+    fun calculateFitWidthTarget(
+        metrics: PdfLayoutMetrics,
+        focusPageIndex: Int = metrics.currentPageIndex,
+        scrubberReservedWidthPx: Float = 0f
+    ): PdfFitWidthTarget {
+        val safeViewportW = if (metrics.viewportWidthPx > 64f) metrics.viewportWidthPx else DEFAULT_VIEWPORT_WIDTH_PX
+        val safeViewportH = if (metrics.viewportHeightPx > 64f) metrics.viewportHeightPx else DEFAULT_VIEWPORT_HEIGHT_PX
+        val safeScrubberInset = scrubberReservedWidthPx.coerceAtLeast(0f)
+        val safePageIndex = focusPageIndex.coerceIn(0, (metrics.pageCount - 1).coerceAtLeast(0))
+        val geom = metrics.geometryFor(safePageIndex)
+
+        return when (metrics.layoutMode) {
+            com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.SINGLE_PAGE -> {
+                val innerW = (safeViewportW - metrics.singlePagePaddingPx * 2f).coerceAtLeast(64f)
+                val innerH = (safeViewportH - metrics.singlePagePaddingPx * 2f).coerceAtLeast(64f)
+                val usableW = (innerW - safeScrubberInset).coerceAtLeast(64f)
+                val (baseW, baseH) = calculateBaseFittedPageSize(
+                    viewportWidthPx = innerW,
+                    viewportHeightPx = innerH,
+                    pageWidthPts = geom.widthPoints,
+                    pageHeightPts = geom.heightPoints
+                )
+                val rawRatio = if (baseW > 0.5f) usableW / baseW else DEFAULT_ZOOM
+                val zoom = if (rawRatio <= 1.001f) DEFAULT_ZOOM else clampZoom(rawRatio)
+                val scaledW = baseW * zoom
+                val scaledH = baseH * zoom
+                val bounds = PdfFocalZoomMath.computeCrossAxisPanBounds(
+                    metrics = metrics,
+                    zoomScale = zoom,
+                    focusPageIndex = safePageIndex
+                )
+                val desiredTopPanY = if (scaledH > innerH + 0.5f) {
+                    ((scaledH - innerH) * 0.5f).coerceIn(0f, bounds.maxPanY)
+                } else {
+                    0f
+                }
+                PdfFitWidthTarget(
+                    zoomScale = zoom,
+                    panOffset = PdfPanOffset(x = 0f, y = desiredTopPanY),
+                    usableWidthPx = usableW,
+                    baseContentWidthPx = baseW,
+                    scaledContentWidthPx = scaledW,
+                    scaledContentHeightPx = scaledH
+                )
+            }
+
+            com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.CONTINUOUS_VERTICAL -> {
+                val contentBaseW = (safeViewportW - metrics.verticalPaddingPx * 2f).coerceAtLeast(120f)
+                val usableW = (contentBaseW - safeScrubberInset).coerceAtLeast(120f)
+                val (baseW, baseH) = PdfPageLayoutMath.computeContinuousVerticalPageSizePx(
+                    containerWidthPx = contentBaseW,
+                    geometry = geom,
+                    zoomScale = DEFAULT_ZOOM
+                )
+                val rawRatio = if (baseW > 0.5f) usableW / baseW else DEFAULT_ZOOM
+                val zoom = if (rawRatio <= 1.001f) DEFAULT_ZOOM else clampZoom(rawRatio)
+                val (scaledW, scaledH) = PdfPageLayoutMath.computeContinuousVerticalPageSizePx(
+                    containerWidthPx = contentBaseW,
+                    geometry = geom,
+                    zoomScale = zoom
+                )
+                PdfFitWidthTarget(
+                    zoomScale = zoom,
+                    panOffset = PdfPanOffset.Zero,
+                    usableWidthPx = usableW,
+                    baseContentWidthPx = baseW,
+                    scaledContentWidthPx = scaledW,
+                    scaledContentHeightPx = scaledH
+                )
+            }
+
+            com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.CONTINUOUS_HORIZONTAL -> {
+                val innerW = (safeViewportW - metrics.horizontalPaddingPx * 2f).coerceAtLeast(120f)
+                val innerH = (safeViewportH - metrics.horizontalPaddingPx * 2f).coerceAtLeast(120f)
+                val usableW = (innerW - safeScrubberInset).coerceAtLeast(120f)
+                val (baseW, baseH) = PdfPageLayoutMath.computeContinuousHorizontalPageSizePx(
+                    containerHeightPx = innerH,
+                    containerWidthPx = innerW,
+                    geometry = geom,
+                    zoomScale = DEFAULT_ZOOM
+                )
+                val rawRatio = if (baseW > 0.5f) usableW / baseW else DEFAULT_ZOOM
+                val zoom = if (rawRatio <= 1.001f) DEFAULT_ZOOM else clampZoom(rawRatio)
+                val (scaledW, scaledH) = PdfPageLayoutMath.computeContinuousHorizontalPageSizePx(
+                    containerHeightPx = innerH,
+                    containerWidthPx = innerW,
+                    geometry = geom,
+                    zoomScale = zoom
+                )
+                val bounds = PdfFocalZoomMath.computeCrossAxisPanBounds(
+                    metrics = metrics,
+                    zoomScale = zoom,
+                    focusPageIndex = safePageIndex
+                )
+                val desiredTopPanY = if (scaledH > innerH + 0.5f) {
+                    ((scaledH - innerH) * 0.5f).coerceIn(0f, bounds.maxPanY)
+                } else {
+                    0f
+                }
+                PdfFitWidthTarget(
+                    zoomScale = zoom,
+                    panOffset = PdfPanOffset(x = 0f, y = desiredTopPanY),
+                    usableWidthPx = usableW,
+                    baseContentWidthPx = baseW,
+                    scaledContentWidthPx = scaledW,
+                    scaledContentHeightPx = scaledH
+                )
+            }
+
+            com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.TWO_PAGE_SPREAD -> {
+                val rowAvailW = (safeViewportW - metrics.spreadHorizontalPaddingPx * 2f).coerceAtLeast(160f)
+                val usableW = (rowAvailW - safeScrubberInset).coerceAtLeast(160f)
+                val spreadRows = PdfPageLayoutMath.computeSpreadRows(metrics.pageCount.coerceAtLeast(1))
+                val rowIdx = PdfPageLayoutMath.spreadRowIndexForPage(safePageIndex, metrics.pageCount.coerceAtLeast(1))
+                val row = spreadRows.getOrNull(rowIdx)
+                val rowGeoms = row?.pageIndices?.map { metrics.geometryFor(it) } ?: listOf(geom)
+                val rowLayout1x = PdfPageLayoutMath.computeTwoPageSpreadRowLayout(
+                    rowAvailableWidthPx = rowAvailW,
+                    baseSpreadGapPx = metrics.spreadBaseGapPx,
+                    pageGeometries = rowGeoms,
+                    zoomScale = DEFAULT_ZOOM
+                )
+                val baseW = rowLayout1x.totalWidthPx
+                val rawRatio = if (baseW > 0.5f) usableW / baseW else DEFAULT_ZOOM
+                val zoom = if (rawRatio <= 1.001f) DEFAULT_ZOOM else clampZoom(rawRatio)
+                val scaledRowLayout = PdfPageLayoutMath.computeTwoPageSpreadRowLayout(
+                    rowAvailableWidthPx = rowAvailW,
+                    baseSpreadGapPx = metrics.spreadBaseGapPx,
+                    pageGeometries = rowGeoms,
+                    zoomScale = zoom
+                )
+                PdfFitWidthTarget(
+                    zoomScale = zoom,
+                    panOffset = PdfPanOffset.Zero,
+                    usableWidthPx = usableW,
+                    baseContentWidthPx = baseW,
+                    scaledContentWidthPx = scaledRowLayout.totalWidthPx,
+                    scaledContentHeightPx = scaledRowLayout.totalHeightPx
+                )
+            }
         }
     }
+
+    /**
+     * Convenience overload returning the exact layout-aware Fit Width zoom scale from [metrics].
+     */
+    fun calculateFitWidthZoom(
+        metrics: PdfLayoutMetrics,
+        focusPageIndex: Int = metrics.currentPageIndex,
+        scrubberReservedWidthPx: Float = 0f
+    ): Float = calculateFitWidthTarget(
+        metrics = metrics,
+        focusPageIndex = focusPageIndex,
+        scrubberReservedWidthPx = scrubberReservedWidthPx
+    ).zoomScale
 
     /**
      * Computes dynamic horizontal and vertical pan limits from actual page aspect ratio,
@@ -392,9 +580,11 @@ object PdfViewportCalculator {
             }
 
             com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode.SINGLE_PAGE -> {
+                val innerW = (safeViewportW - 32f * safeDensity).coerceAtLeast(64f)
+                val innerH = (safeViewportH - 32f * safeDensity).coerceAtLeast(64f)
                 val (baseW, baseH) = calculateBaseFittedPageSize(
-                    viewportWidthPx = safeViewportW,
-                    viewportHeightPx = safeViewportH,
+                    viewportWidthPx = innerW,
+                    viewportHeightPx = innerH,
                     pageWidthPts = pageWidthPts,
                     pageHeightPts = pageHeightPts
                 )

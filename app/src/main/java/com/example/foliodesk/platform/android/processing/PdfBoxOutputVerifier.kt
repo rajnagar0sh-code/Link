@@ -284,12 +284,14 @@ class PdfBoxOutputVerifier(
                                 )
                             }
                             val normalizedPage = Normalizer.normalize(pageText, Normalizer.Form.NFC).lowercase()
-                            val missingOnPage = nonBlankTokens.firstOrNull { tok ->
+                            val missingCount = nonBlankTokens.count { tok ->
                                 !normalizedPage.contains(Normalizer.normalize(tok, Normalizer.Form.NFC).lowercase())
                             }
-                            if (missingOnPage != null) {
+                            if (missingCount > 0) {
                                 return OutputVerificationResult.VerificationFailed(
-                                    "Per-page text verification failed on page ${pageIdx + 1}: expected searchable token missing from page text layer."
+                                    "PDF text extraction verification failed on page ${pageIdx + 1}: " +
+                                        "$missingCount of ${nonBlankTokens.size} expected searchable token(s) " +
+                                        "could not be extracted from the saved PDF text layer."
                                 )
                             }
                         }

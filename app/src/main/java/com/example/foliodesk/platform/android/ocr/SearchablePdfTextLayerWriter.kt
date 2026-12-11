@@ -3,6 +3,7 @@ package com.example.foliodesk.platform.android.ocr
 import android.content.Context
 import com.example.foliodesk.core.shared.domain.viewer.PdfPageCoordinateMapper
 import com.example.foliodesk.core.shared.ocr.OcrPageResult
+import com.example.foliodesk.core.shared.ocr.TextLayerEmbeddingReport
 import com.example.foliodesk.core.shared.repository.DiagnosticLogger
 import com.example.foliodesk.platform.android.processing.AndroidPdfFileIo
 import com.tom_roush.pdfbox.pdmodel.PDDocument
@@ -127,7 +128,7 @@ class SearchablePdfTextLayerWriter(
     /**
      * Appends invisible Unicode OCR words onto [page] aligned with [pageResult]'s normalized
      * visual coordinates, accounting accurately for `cropBox`, inherited `page.rotation`
-     * (0/90/180/270), and any OSD sideways-scan orientation correction
+     * (0/90/180/270), and any OSD orientation correction
      * (`pageResult.appliedOrientationCorrectionDegrees`).
      *
      * Returns the number of words successfully embedded on the page.
@@ -137,8 +138,33 @@ class SearchablePdfTextLayerWriter(
         page: PDPage,
         pageResult: OcrPageResult,
         fontBundle: DocumentFontBundle
-    ): Int {
-        if (pageResult.words.isEmpty()) return 0
+    ): Int = embedInvisibleTextLayerWithReport(
+        document = document,
+        page = page,
+        pageResult = pageResult,
+        fontBundle = fontBundle
+    ).wordsSuccessfullyWritten
+
+    /**
+     * Appends invisible Unicode OCR words onto [page] and returns a structured
+     * [TextLayerEmbeddingReport] detailing candidate words received, words written, skipped,
+     * rejected for unsupported glyphs or invalid geometry, text-matrix/write failures, and
+     * words with valid embedded positions.
+     */
+    fun embedInvisibleTextLayerWithReport(
+        document: PDDocument,
+        page: PDPage,
+        pageResult: OcrPageResult,
+        fontBundle: DocumentFontBundle
+    ): TextLayerEmbeddingReport {
+        val candidateCount = pageResult.words.size
+        if (candidateCount == 0) {
+            return TextLayerEmbeddingReport(
+                pageIndex = pageResult.pageIndex,
+                candidateWordsReceived = 0,
+                wordsSuccessfullyWritten = 0
+            )
+        }
 
         val cropBox = page.cropBox ?: page.mediaBox
         val llx = cropBox.lowerLeftX
@@ -153,83 +179,146 @@ class SearchablePdfTextLayerWriter(
         val effectiveVisualHeightPts = if (effectiveRotation == 90 || effectiveRotation == 270) boxW else boxH
 
         var embeddedCount = 0
+        var skippedCount = 0
+        var unsupportedGlyphCount = 0
+        var invalidGeometryCount = 0
+        var writeFailureCount = 0
+        var validEmbeddedPositionsCount = 0
+        val verificationTokens = LinkedHashSet<String>()
 
-        PDPageContentStream(
-            document,
-            page,
-            PDPageContentStream.AppendMode.APPEND,
-            true,
-            true
-        ).use { content ->
-            content.saveGraphicsState()
+        val streamResult = runCatching {
+            PDPageContentStream(
+                document,
+                page,
+                PDPageContentStream.AppendMode.APPEND,
+                true,
+                true
+            ).use { content ->
+                content.saveGraphicsState()
 
-            for (word in pageResult.words) {
-                val rawText = sanitizeForPdfEmbedding(word.text)
-                if (rawText.isEmpty() || !word.boundingBox.isValid) continue
+                for (word in pageResult.words) {
+                    val rawText = sanitizeForPdfEmbedding(word.text)
+                    if (rawText.isEmpty()) {
+                        skippedCount++
+                        continue
+                    }
+                    if (!word.boundingBox.isValid) {
+                        invalidGeometryCount++
+                        continue
+                    }
 
-                val font = fontBundle.fontForText(rawText)
-                val encodableText = filterEncodableCharacters(rawText, font)
-                if (encodableText.isEmpty()) continue
-                val pdfVisualText = prepareForPdfVisualOrder(encodableText)
+                    val font = fontBundle.fontForText(rawText)
+                    val encodableText = filterEncodableCharacters(rawText, font)
+                    if (encodableText.isEmpty()) {
+                        unsupportedGlyphCount++
+                        continue
+                    }
+                    val pdfVisualText = prepareForPdfVisualOrder(encodableText)
 
-                // Project visual-page normalized box into the word's upright reading space
-                // when OSD rotated a sideways raster scan inside a /Rotate=0 (or rotated) page.
-                val box = projectVisualBoxToOsdUpright(
-                    box = word.boundingBox.clamped(),
-                    osdClockwiseRotationDegrees = osdRotation
-                )
-                if (!box.isValid) continue
+                    // Project visual-page normalized box into the word's upright reading space
+                    // when OSD rotated a sideways raster scan inside a /Rotate=0 (or rotated) page.
+                    val box = projectVisualBoxToOsdUpright(
+                        box = word.boundingBox.clamped(),
+                        osdClockwiseRotationDegrees = osdRotation
+                    )
+                    if (!box.isValid) {
+                        invalidGeometryCount++
+                        continue
+                    }
 
-                val targetWordHeightPts = (box.height * effectiveVisualHeightPts)
-                    .coerceIn(4f, effectiveVisualHeightPts * 0.5f)
-                val targetWordWidthPts = (box.width * effectiveVisualWidthPts).coerceAtLeast(2f)
+                    val targetWordHeightPts = (box.height * effectiveVisualHeightPts)
+                        .coerceIn(4f, effectiveVisualHeightPts * 0.5f)
+                    val targetWordWidthPts = (box.width * effectiveVisualWidthPts).coerceAtLeast(2f)
 
-                // GlyphlessUnicodeTtfBuilder defines ASCENT=800 (+0.80*em) and DESCENT=-200 (-0.20*em),
-                // so total vertical span == 1.00 * fontSize: baseline at bottom - 0.20*h with
-                // fontSize == targetWordHeightPts round-trips the exact OCR word bounding box.
-                val baselineNormY = (box.bottom - box.height * 0.20f).coerceIn(0f, 1f)
-                val startNormX = box.left.coerceIn(0f, 1f)
+                    // GlyphlessUnicodeTtfBuilder defines ASCENT=800 (+0.80*em) and DESCENT=-200 (-0.20*em),
+                    // so total vertical span == 1.00 * fontSize: baseline at bottom - 0.20*h with
+                    // fontSize == targetWordHeightPts round-trips the exact OCR word bounding box.
+                    val baselineNormY = (box.bottom - box.height * 0.20f).coerceIn(0f, 1f)
+                    val startNormX = box.left.coerceIn(0f, 1f)
 
-                val fontSize = targetWordHeightPts.coerceIn(4f, 144f)
-                val naturalWidthPts = runCatching {
-                    (font.getStringWidth(pdfVisualText) / 1000f) * fontSize
-                }.getOrDefault(targetWordWidthPts)
+                    val fontSize = targetWordHeightPts.coerceIn(4f, 144f)
+                    val naturalWidthPts = runCatching {
+                        (font.getStringWidth(pdfVisualText) / 1000f) * fontSize
+                    }.getOrDefault(targetWordWidthPts)
 
-                val horizontalScalePct = if (naturalWidthPts > 0.1f) {
-                    ((targetWordWidthPts / naturalWidthPts) * 100f).coerceIn(25f, 400f)
-                } else {
-                    100f
+                    val horizontalScalePct = if (naturalWidthPts > 0.1f) {
+                        ((targetWordWidthPts / naturalWidthPts) * 100f).coerceIn(25f, 400f)
+                    } else {
+                        100f
+                    }
+
+                    val matrix = computePdfTextMatrix(
+                        normX = startNormX,
+                        normBaselineY = baselineNormY,
+                        llx = llx,
+                        lly = lly,
+                        boxW = boxW,
+                        boxH = boxH,
+                        rotation = effectiveRotation
+                    )
+
+                    val hasFiniteMatrix = matrix.translateX.isFinite() &&
+                        matrix.translateY.isFinite() &&
+                        matrix.scaleX.isFinite() &&
+                        matrix.scaleY.isFinite() &&
+                        fontSize.isFinite() &&
+                        horizontalScalePct.isFinite()
+                    if (!hasFiniteMatrix) {
+                        invalidGeometryCount++
+                        continue
+                    }
+
+                    val wroteWord = runCatching {
+                        content.beginText()
+                        content.setRenderingMode(RenderingMode.NEITHER)
+                        content.setFont(font, fontSize)
+                        content.setHorizontalScaling(horizontalScalePct)
+                        content.setTextMatrix(matrix)
+                        content.showText(pdfVisualText)
+                        content.endText()
+                    }.isSuccess
+
+                    if (wroteWord) {
+                        embeddedCount++
+                        validEmbeddedPositionsCount++
+                        val cleanToken = encodableText.trim()
+                        if (verificationTokens.size < 3 &&
+                            cleanToken.length >= 2 &&
+                            cleanToken.none { it.isISOControl() } &&
+                            cleanToken.any { it.isLetterOrDigit() }
+                        ) {
+                            verificationTokens.add(cleanToken)
+                        }
+                    } else {
+                        writeFailureCount++
+                    }
                 }
 
-                val matrix = computePdfTextMatrix(
-                    normX = startNormX,
-                    normBaselineY = baselineNormY,
-                    llx = llx,
-                    lly = lly,
-                    boxW = boxW,
-                    boxH = boxH,
-                    rotation = effectiveRotation
-                )
-
-                val wroteWord = runCatching {
-                    content.beginText()
-                    content.setRenderingMode(RenderingMode.NEITHER)
-                    content.setFont(font, fontSize)
-                    content.setHorizontalScaling(horizontalScalePct)
-                    content.setTextMatrix(matrix)
-                    content.showText(pdfVisualText)
-                    content.endText()
-                }.isSuccess
-
-                if (wroteWord) {
-                    embeddedCount++
-                }
+                content.restoreGraphicsState()
             }
-
-            content.restoreGraphicsState()
         }
 
-        return embeddedCount
+        if (streamResult.isFailure) {
+            val remaining = (candidateCount - embeddedCount - skippedCount - unsupportedGlyphCount - invalidGeometryCount - writeFailureCount)
+                .coerceAtLeast(1)
+            writeFailureCount += remaining
+            logger.warn(
+                "SearchablePdfWriter",
+                "Text-layer stream write failure on page ${pageResult.pageIndex + 1}: ${streamResult.exceptionOrNull()?.javaClass?.simpleName}"
+            )
+        }
+
+        return TextLayerEmbeddingReport(
+            pageIndex = pageResult.pageIndex,
+            candidateWordsReceived = candidateCount,
+            wordsSuccessfullyWritten = embeddedCount,
+            wordsSkipped = skippedCount,
+            wordsRejectedUnsupportedGlyphs = unsupportedGlyphCount,
+            wordsRejectedInvalidGeometry = invalidGeometryCount,
+            textMatrixOrWriteFailures = writeFailureCount,
+            wordsWithValidEmbeddedPositions = validEmbeddedPositionsCount,
+            embeddedVerificationTokens = verificationTokens.toList()
+        )
     }
 
     /**

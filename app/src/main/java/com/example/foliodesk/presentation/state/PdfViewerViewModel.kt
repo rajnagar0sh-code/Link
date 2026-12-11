@@ -442,7 +442,30 @@ class PdfViewerViewModel(
         }
         observedPrimaryScrollPosition = PdfPrimaryScrollPosition(initialScrollItem, 0)
         zoomCoordinator.syncObservedPrimaryScroll(observedPrimaryScrollPosition)
+
+        if (current.fitMode == PdfFitMode.FIT_WIDTH) {
+            val fitTarget = PdfViewportCalculator.calculateFitWidthTarget(
+                metrics = layoutMetrics,
+                focusPageIndex = current.currentPageIndex
+            )
+            zoomCoordinator.syncImmediate(fitTarget.zoomScale, fitTarget.panOffset)
+        } else {
+            val clampedBounds = PdfFocalZoomMath.computeCrossAxisPanBounds(
+                metrics = layoutMetrics,
+                zoomScale = zoomCoordinator.targetZoom,
+                focusPageIndex = current.currentPageIndex
+            )
+            val clampedPan = PdfPanOffset(
+                x = zoomCoordinator.targetPan.x.coerceIn(-clampedBounds.maxPanX, clampedBounds.maxPanX),
+                y = zoomCoordinator.targetPan.y.coerceIn(-clampedBounds.maxPanY, clampedBounds.maxPanY)
+            )
+            zoomCoordinator.syncImmediate(zoomCoordinator.targetZoom, clampedPan)
+        }
+
         val snap = zoomCoordinator.snapshot()
+        if (abs(snap.targetZoom - current.zoomScale) > 0.005f) {
+            visiblePageNormalizedRects = emptyMap()
+        }
         val scrollReq = PdfScrollToPageRequest(
             nonce = scrollRequestCounter.incrementAndGet(),
             pageIndex = current.currentPageIndex,
@@ -459,6 +482,8 @@ class PdfViewerViewModel(
                 zoomScale = snap.targetZoom,
                 focusPageIndex = current.currentPageIndex
             ),
+            visibleTiles = if (abs(snap.targetZoom - current.zoomScale) > 0.005f) emptyList() else current.visibleTiles,
+            pageTiles = if (abs(snap.targetZoom - current.zoomScale) > 0.005f) emptyMap() else current.pageTiles,
             scrollRequest = scrollReq,
             focalScrollTarget = null
         )
@@ -560,26 +585,9 @@ class PdfViewerViewModel(
 
                     val firstGeom = geometries.firstOrNull()
                         ?: PdfPageGeometry(pageIndex = 0, widthPoints = 595, heightPoints = 842)
-
-                    zoomCoordinator.updateGeometry(
-                        viewportWidthPx = DEFAULT_VIEWPORT_W,
-                        viewportHeightPx = DEFAULT_VIEWPORT_H,
-                        pageWidthPts = firstGeom.widthPoints,
-                        pageHeightPts = firstGeom.heightPoints,
-                        panClampMode = PdfPageLayoutMath.panClampModeForLayout(activeLayoutMode)
-                    )
-                    zoomCoordinator.syncImmediate(PdfViewportCalculator.DEFAULT_ZOOM, PdfPanOffset.Zero)
-
-                    val initialBounds = PdfViewportCalculator.calculatePanBounds(
-                        zoomScale = PdfViewportCalculator.DEFAULT_ZOOM,
-                        viewportWidthPx = DEFAULT_VIEWPORT_W,
-                        viewportHeightPx = DEFAULT_VIEWPORT_H,
-                        pageWidthPts = firstGeom.widthPoints,
-                        pageHeightPts = firstGeom.heightPoints
-                    )
                     val annotateTool = container.toolRegistry.getById(Phase1ToolCatalog.TOOL_ANNOTATE_PDF)
 
-                    _uiState.value = PdfViewerUiState.Ready(
+                    val draftReady = PdfViewerUiState.Ready(
                         document = updatedDoc,
                         uriReference = activeUriReference,
                         currentPageIndex = 0,
@@ -603,11 +611,21 @@ class PdfViewerViewModel(
                         fitMode = PdfFitMode.FIT_PAGE,
                         panOffset = PdfPanOffset.Zero,
                         displayPanOffset = PdfPanOffset.Zero,
-                        panBounds = initialBounds,
+                        panBounds = PdfPanBounds(0f, 0f, 0f, 0f, 0f, 0f),
                         viewportWidthPx = DEFAULT_VIEWPORT_W,
                         viewportHeightPx = DEFAULT_VIEWPORT_H,
                         annotateToolDefinition = annotateTool
                     )
+                    val initialMetrics = buildLayoutMetrics(draftReady)
+                    zoomCoordinator.updateLayoutMetrics(initialMetrics)
+                    zoomCoordinator.syncImmediate(PdfViewportCalculator.DEFAULT_ZOOM, PdfPanOffset.Zero)
+                    val initialBounds = PdfFocalZoomMath.computeCrossAxisPanBounds(
+                        metrics = initialMetrics,
+                        zoomScale = PdfViewportCalculator.DEFAULT_ZOOM,
+                        focusPageIndex = 0
+                    )
+
+                    _uiState.value = draftReady.copy(panBounds = initialBounds)
 
                     val initialVisible = computeExpectedVisiblePagesForLayout(
                         mode = activeLayoutMode,
@@ -639,17 +657,6 @@ class PdfViewerViewModel(
             abs(current.layoutDensity - effectiveDensity) < 0.01f
         ) return
 
-        val effectiveZoom = if (current.fitMode == PdfFitMode.FIT_WIDTH) {
-            PdfViewportCalculator.calculateFitWidthZoom(
-                viewportWidthPx = widthPx,
-                viewportHeightPx = heightPx,
-                pageWidthPts = current.pageWidthPoints,
-                pageHeightPts = current.pageHeightPoints
-            )
-        } else {
-            current.zoomScale
-        }
-
         val metrics = buildLayoutMetrics(
             current.copy(
                 viewportWidthPx = widthPx,
@@ -658,10 +665,29 @@ class PdfViewerViewModel(
             )
         )
         zoomCoordinator.updateLayoutMetrics(metrics)
-        if (abs(effectiveZoom - zoomCoordinator.targetZoom) > 0.002f) {
-            zoomCoordinator.syncImmediate(effectiveZoom, zoomCoordinator.targetPan)
+
+        if (current.fitMode == PdfFitMode.FIT_WIDTH) {
+            val fitTarget = PdfViewportCalculator.calculateFitWidthTarget(
+                metrics = metrics,
+                focusPageIndex = current.currentPageIndex
+            )
+            zoomCoordinator.syncImmediate(fitTarget.zoomScale, fitTarget.panOffset)
+        } else {
+            val boundsForZoom = PdfFocalZoomMath.computeCrossAxisPanBounds(
+                metrics = metrics,
+                zoomScale = zoomCoordinator.targetZoom,
+                focusPageIndex = current.currentPageIndex
+            )
+            val clampedPan = PdfPanOffset(
+                x = zoomCoordinator.targetPan.x.coerceIn(-boundsForZoom.maxPanX, boundsForZoom.maxPanX),
+                y = zoomCoordinator.targetPan.y.coerceIn(-boundsForZoom.maxPanY, boundsForZoom.maxPanY)
+            )
+            zoomCoordinator.syncImmediate(zoomCoordinator.targetZoom, clampedPan)
         }
+
         val snap = zoomCoordinator.snapshot()
+        val zoomChanged = abs(snap.targetZoom - current.zoomScale) > 0.005f
+        visiblePageNormalizedRects = emptyMap()
 
         val bounds = PdfFocalZoomMath.computeCrossAxisPanBounds(
             metrics = metrics,
@@ -677,6 +703,8 @@ class PdfViewerViewModel(
             panBounds = bounds,
             panOffset = snap.targetPan,
             displayPanOffset = snap.displayPan,
+            visibleTiles = if (zoomChanged) emptyList() else current.visibleTiles,
+            pageTiles = if (zoomChanged) emptyMap() else current.pageTiles,
             animateNextTransform = false
         )
         _uiState.value = updated
@@ -781,7 +809,7 @@ class PdfViewerViewModel(
         if (clamped == current.currentPageIndex) return
         val geom = current.geometryForPage(clamped)
         val cachedPreview = previewCache.get(current.uriReference, clamped)
-        _uiState.value = current.copy(
+        val updated = current.copy(
             currentPageIndex = clamped,
             renderedBitmap = cachedPreview?.bitmap ?: current.renderedBitmap,
             renderedBitmapPageIndex = if (cachedPreview != null) clamped else current.renderedBitmapPageIndex,
@@ -791,6 +819,15 @@ class PdfViewerViewModel(
             pageRotationDegrees = geom.rotationDegrees,
             pageCropSignature = geom.cropSignature,
             visibleTiles = current.pageTiles[clamped].orEmpty()
+        )
+        val metrics = buildLayoutMetrics(updated)
+        zoomCoordinator.updateLayoutMetrics(metrics)
+        _uiState.value = updated.copy(
+            panBounds = PdfFocalZoomMath.computeCrossAxisPanBounds(
+                metrics = metrics,
+                zoomScale = updated.zoomScale,
+                focusPageIndex = clamped
+            )
         )
     }
 
@@ -879,14 +916,7 @@ class PdfViewerViewModel(
         if (nextPageIndex != current.currentPageIndex) {
             val geom = current.geometryForPage(nextPageIndex)
             val cachedPreview = previewCache.get(current.uriReference, nextPageIndex)
-            zoomCoordinator.updateGeometry(
-                viewportWidthPx = current.viewportWidthPx,
-                viewportHeightPx = current.viewportHeightPx,
-                pageWidthPts = geom.widthPoints,
-                pageHeightPts = geom.heightPoints,
-                panClampMode = PdfPageLayoutMath.panClampModeForLayout(current.pageLayoutMode)
-            )
-            latest = current.copy(
+            val pageUpdated = current.copy(
                 currentPageIndex = nextPageIndex,
                 renderedBitmap = cachedPreview?.bitmap ?: current.renderedBitmap,
                 renderedBitmapPageIndex = if (cachedPreview != null) nextPageIndex else current.renderedBitmapPageIndex,
@@ -896,6 +926,53 @@ class PdfViewerViewModel(
                 pageRotationDegrees = geom.rotationDegrees,
                 pageCropSignature = geom.cropSignature,
                 visibleTiles = current.pageTiles[nextPageIndex].orEmpty()
+            )
+            val metrics = buildLayoutMetrics(pageUpdated)
+            zoomCoordinator.updateLayoutMetrics(metrics)
+            var nextZoom = pageUpdated.zoomScale
+            var nextDisplayZoom = pageUpdated.displayZoomScale
+            var nextPan = pageUpdated.panOffset
+            var nextDisplayPan = pageUpdated.displayPanOffset
+            var tilesCleared = false
+
+            if (pageUpdated.fitMode == PdfFitMode.FIT_WIDTH &&
+                !pageUpdated.isPinchActive &&
+                !activeScrubber.isDragging
+            ) {
+                val fitTarget = PdfViewportCalculator.calculateFitWidthTarget(
+                    metrics = metrics,
+                    focusPageIndex = nextPageIndex
+                )
+                if (abs(fitTarget.zoomScale - pageUpdated.zoomScale) > 0.02f ||
+                    abs(fitTarget.panOffset.x - pageUpdated.panOffset.x) > 1f ||
+                    abs(fitTarget.panOffset.y - pageUpdated.panOffset.y) > 1f
+                ) {
+                    zoomCoordinator.syncImmediate(fitTarget.zoomScale, fitTarget.panOffset)
+                    val snap = zoomCoordinator.snapshot()
+                    nextZoom = snap.targetZoom
+                    nextDisplayZoom = snap.displayZoom
+                    nextPan = snap.targetPan
+                    nextDisplayPan = snap.displayPan
+                    if (abs(nextZoom - pageUpdated.zoomScale) > 0.005f) {
+                        visiblePageNormalizedRects = emptyMap()
+                        tilesCleared = true
+                    }
+                }
+            }
+
+            val updatedBounds = PdfFocalZoomMath.computeCrossAxisPanBounds(
+                metrics = metrics,
+                zoomScale = nextZoom,
+                focusPageIndex = nextPageIndex
+            )
+            latest = pageUpdated.copy(
+                zoomScale = nextZoom,
+                displayZoomScale = nextDisplayZoom,
+                panOffset = nextPan,
+                displayPanOffset = nextDisplayPan,
+                panBounds = updatedBounds,
+                visibleTiles = if (tilesCleared) emptyList() else pageUpdated.visibleTiles,
+                pageTiles = if (tilesCleared) emptyMap() else pageUpdated.pageTiles
             )
             _uiState.value = latest
         }
@@ -970,24 +1047,46 @@ class PdfViewerViewModel(
             cancelTileRenderingLocked()
         }
 
-        val preservedZoom = current.zoomScale
-        zoomCoordinator.updateGeometry(
-            viewportWidthPx = current.viewportWidthPx,
-            viewportHeightPx = current.viewportHeightPx,
-            pageWidthPts = geom.widthPoints,
-            pageHeightPts = geom.heightPoints,
-            panClampMode = PdfPageLayoutMath.panClampModeForLayout(current.pageLayoutMode)
+        val pageDraft = current.copy(
+            currentPageIndex = clamped,
+            pageWidthPoints = geom.widthPoints,
+            pageHeightPoints = geom.heightPoints,
+            pageRotationDegrees = geom.rotationDegrees,
+            pageCropSignature = geom.cropSignature
         )
-        if (current.pageLayoutMode == PdfPageLayoutMode.SINGLE_PAGE && focusBox == null) {
-            zoomCoordinator.syncImmediate(preservedZoom, PdfPanOffset.Zero)
+        val metrics = buildLayoutMetrics(pageDraft)
+        zoomCoordinator.updateLayoutMetrics(metrics)
+
+        if (current.fitMode == PdfFitMode.FIT_WIDTH && focusBox == null) {
+            val fitTarget = PdfViewportCalculator.calculateFitWidthTarget(
+                metrics = metrics,
+                focusPageIndex = clamped
+            )
+            zoomCoordinator.syncImmediate(fitTarget.zoomScale, fitTarget.panOffset)
+        } else if (current.pageLayoutMode == PdfPageLayoutMode.SINGLE_PAGE && focusBox == null) {
+            zoomCoordinator.syncImmediate(current.zoomScale, PdfPanOffset.Zero)
+        } else {
+            val boundsForZoom = PdfFocalZoomMath.computeCrossAxisPanBounds(
+                metrics = metrics,
+                zoomScale = zoomCoordinator.targetZoom,
+                focusPageIndex = clamped
+            )
+            val clampedPan = PdfPanOffset(
+                x = zoomCoordinator.targetPan.x.coerceIn(-boundsForZoom.maxPanX, boundsForZoom.maxPanX),
+                y = zoomCoordinator.targetPan.y.coerceIn(-boundsForZoom.maxPanY, boundsForZoom.maxPanY)
+            )
+            zoomCoordinator.syncImmediate(zoomCoordinator.targetZoom, clampedPan)
         }
+
         val snap = zoomCoordinator.snapshot()
-        val bounds = PdfViewportCalculator.calculatePanBounds(
+        val zoomChanged = abs(snap.targetZoom - current.zoomScale) > 0.005f
+        if (zoomChanged) {
+            visiblePageNormalizedRects = emptyMap()
+        }
+        val bounds = PdfFocalZoomMath.computeCrossAxisPanBounds(
+            metrics = metrics,
             zoomScale = snap.targetZoom,
-            viewportWidthPx = current.viewportWidthPx,
-            viewportHeightPx = current.viewportHeightPx,
-            pageWidthPts = geom.widthPoints,
-            pageHeightPts = geom.heightPoints
+            focusPageIndex = clamped
         )
 
         // Clear stale selection belonging to another page when explicitly jumping pages
@@ -1025,17 +1124,20 @@ class PdfViewerViewModel(
             pageHeightPoints = geom.heightPoints,
             pageRotationDegrees = geom.rotationDegrees,
             pageCropSignature = geom.cropSignature,
+            zoomScale = snap.targetZoom,
+            displayZoomScale = snap.displayZoom,
             panOffset = snap.targetPan,
             displayPanOffset = snap.displayPan,
             panBounds = bounds,
             animateNextTransform = false,
-            visibleTiles = if (current.pageLayoutMode == PdfPageLayoutMode.SINGLE_PAGE) {
+            visibleTiles = if (current.pageLayoutMode == PdfPageLayoutMode.SINGLE_PAGE || zoomChanged) {
                 emptyList()
             } else {
                 current.pageTiles[clamped].orEmpty()
             },
-            tileQualityBucket = if (current.pageLayoutMode == PdfPageLayoutMode.SINGLE_PAGE) 0 else current.tileQualityBucket,
-            tileEffectiveFullWidthPx = if (current.pageLayoutMode == PdfPageLayoutMode.SINGLE_PAGE) 0 else current.tileEffectiveFullWidthPx,
+            pageTiles = if (zoomChanged) emptyMap() else current.pageTiles,
+            tileQualityBucket = if (current.pageLayoutMode == PdfPageLayoutMode.SINGLE_PAGE || zoomChanged) 0 else current.tileQualityBucket,
+            tileEffectiveFullWidthPx = if (current.pageLayoutMode == PdfPageLayoutMode.SINGLE_PAGE || zoomChanged) 0 else current.tileEffectiveFullWidthPx,
             isRenderingTiles = false,
             isRenderingHighRes = cachedPreview == null && current.renderedBitmap != null,
             isRenderingPage = cachedPreview == null && current.renderedBitmap == null,
@@ -1252,27 +1354,15 @@ class PdfViewerViewModel(
 
     fun fitToWidth() {
         val current = _uiState.value as? PdfViewerUiState.Ready ?: return
-        val targetZoom = PdfViewportCalculator.calculateFitWidthZoom(
-            viewportWidthPx = current.viewportWidthPx,
-            viewportHeightPx = current.viewportHeightPx,
-            pageWidthPts = current.pageWidthPoints,
-            pageHeightPts = current.pageHeightPoints
-        )
-        val topBounds = PdfViewportCalculator.calculatePanBounds(
-            zoomScale = targetZoom,
-            viewportWidthPx = current.viewportWidthPx,
-            viewportHeightPx = current.viewportHeightPx,
-            pageWidthPts = current.pageWidthPoints,
-            pageHeightPts = current.pageHeightPoints
+        val metrics = buildLayoutMetrics(current)
+        val fitTarget = PdfViewportCalculator.calculateFitWidthTarget(
+            metrics = metrics,
+            focusPageIndex = current.currentPageIndex
         )
         setZoom(
-            scale = targetZoom,
+            scale = fitTarget.zoomScale,
             fitMode = PdfFitMode.FIT_WIDTH,
-            panOverride = if (current.pageLayoutMode == PdfPageLayoutMode.SINGLE_PAGE) {
-                PdfPanOffset(x = 0f, y = topBounds.maxPanY)
-            } else {
-                PdfPanOffset.Zero
-            },
+            panOverride = fitTarget.panOffset,
             animate = true
         )
     }

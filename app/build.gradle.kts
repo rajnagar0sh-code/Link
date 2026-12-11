@@ -13,18 +13,18 @@ val resolvedVersionCode: Int =
   if (foliodeskReleaseMode == "production") {
     val rawCode = (findProperty("foliodeskReleaseVersionCode") as? String)?.trim()
     val parsed = rawCode?.toIntOrNull()
-    require(parsed != null && parsed >= 13) {
-      "Production builds (-PfoliodeskReleaseMode=production) require an explicit Play Console verified -PfoliodeskReleaseVersionCode=<N> (>= 13)."
+    require(parsed != null && parsed >= 14) {
+      "Production builds (-PfoliodeskReleaseMode=production) require an explicit Play Console verified -PfoliodeskReleaseVersionCode=<N> (>= 14)."
     }
     parsed
   } else {
-    13
+    14
   }
 val resolvedVersionName: String =
   if (foliodeskReleaseMode == "production") {
     (findProperty("foliodeskReleaseVersionName") as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0"
   } else {
-    "0.3.3-dev"
+    "0.3.3.1-dev"
   }
 
 android {

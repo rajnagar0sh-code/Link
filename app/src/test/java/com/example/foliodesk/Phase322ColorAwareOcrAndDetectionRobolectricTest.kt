@@ -242,10 +242,10 @@ class Phase322ColorAwareOcrAndDetectionRobolectricTest {
 
     @Test
     fun `versioning matches Phase 3_2_2 and preserves tool catalog and honest handwriting status`() {
-        assertEquals("Phase 3.3", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.3-dev", BrandIdentity.VERSION_LABEL)
-        assertEquals("0.3.3-dev", BuildConfig.VERSION_NAME)
-        assertEquals(13, BuildConfig.VERSION_CODE)
+        assertEquals("Phase 3.3.1", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.3.3.1-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("0.3.3.1-dev", BuildConfig.VERSION_NAME)
+        assertEquals(14, BuildConfig.VERSION_CODE)
 
         val tools = Phase1ToolCatalog.entries
         assertEquals(53, tools.size)
@@ -759,25 +759,20 @@ class Phase322ColorAwareOcrAndDetectionRobolectricTest {
             )
         )
 
-        assertTrue("Expected Success, got $result", result is ProcessingResult.Success)
-        val completed = result as ProcessingResult.Success
-        // Portrait A4 page rotated 90° clockwise for recognition becomes landscape (width > height)!
-        assertTrue(
-            "Recognition bitmap should be rotated 90° (landscape: $recognitionBitmapWidth x $recognitionBitmapHeight)",
-            recognitionBitmapWidth > recognitionBitmapHeight
+        assertTrue("Expected honest Failure for sideways raster scan, got $result", result is ProcessingResult.Failure)
+        val failure = result as ProcessingResult.Failure
+        assertEquals(
+            com.example.foliodesk.core.shared.ocr.OcrFailureCategory.ROTATED_RASTER_COORDINATE_UNVERIFIED.name,
+            failure.error.code
         )
-        assertEquals(90, completed.ocrSummary?.perPageDiagnostics?.firstOrNull()?.appliedOrientationCorrectionDegrees)
-
-        // Original PDF page rotation must remain 0° untouched and token must be searchable
-        val outFile = container.pdfFileIo.materializeInput(
-            completed.outputUriReferences.first(),
-            workDir,
-            "orient_90_verify"
-        ).getOrThrow()
-        PDDocument.load(outFile).use { outDoc ->
-            assertEquals("Output PDF page rotation must remain untouched (0°)", 0, outDoc.getPage(0).rotation)
-            val text = PDFTextStripper().apply { sortByPosition = true }.getText(outDoc)
-            assertTrue("Recovered token must be searchable, got: [$text]", text.contains("RotatedRecoveredToken"))
+        assertTrue(
+            "Error message should honestly explain sideways scan refusal: ${failure.error.userMessage}",
+            failure.error.userMessage.contains("Sideways", ignoreCase = true) &&
+                failure.error.userMessage.contains("original PDF has not been changed", ignoreCase = true)
+        )
+        // Original input PDF remains intact and untouched (rotation == 0)
+        PDDocument.load(pdfFile).use { origDoc ->
+            assertEquals("Original PDF page rotation must remain untouched (0°)", 0, origDoc.getPage(0).rotation)
         }
     }
 
