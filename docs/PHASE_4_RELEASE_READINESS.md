@@ -1,4 +1,4 @@
-# Papevia — Phase 4 Release Readiness & Verification Matrix
+# PageOrbit — Phase 4 Release Readiness & Verification Matrix
 
 - **Version:** `0.4.0-dev` (`versionCode = 15`, `RELEASE_PHASE = "Phase 4"`)
 - **Application ID:** `com.aistudio.foliodesk.vkmqrx` (`namespace = "com.example"`)
@@ -50,7 +50,7 @@ Every `AVAILABLE` tool was audited in source code and exercised via automated JV
 Execute on at least one physical Android phone (API 24–35/36) and one tablet/foldable before declaring Play Store GO:
 
 - [ ] **Fresh Install & First-Launch Privacy:** Install release-signed APK/AAB on clean device -> verify `FirstLaunchPrivacyScreen` appears, "Read Full Privacy Policy" opens offline policy, tapping "Continue" enters workspace, relaunch does NOT re-show intro.
-- [ ] **Incoming External PDF Intent on Cold Start:** Clear app data -> open a `.pdf` from Files/Gmail with Papevia -> verify privacy intro shows queued-document banner -> tap "Continue" -> verify the PDF opens immediately in viewer.
+- [ ] **Incoming External PDF Intent on Cold Start:** Clear app data -> open a `.pdf` from Files/Gmail with PageOrbit -> verify privacy intro shows queued-document banner -> tap "Continue" -> verify the PDF opens immediately in viewer.
 - [ ] **All 16 Tools End-to-End:** Run each of the 16 tools on real documents (multi-page PDF, images, UTF-8/Bengali/Devanagari TXT, local HTML), verify outputs open cleanly, Save As / Share / Print work, and original files remain untouched.
 - [ ] **Native Android Tesseract OCR on Hardware:** Download `osd` + `eng` (and a non-Latin script such as `ben` or `hin`) from Settings → OCR & Language Models with explicit confirmation dialog -> run Auto-Detect and Manual OCR on printed/mixed-content/rotated PDFs -> verify selectable text accuracy and highlights in viewer -> test cancelling a download and removing an idle model (and verify removal is blocked during an active OCR job).
 - [ ] **PDF Viewer 4 Layouts & Scrubber:** Open a 20+ page PDF -> verify crisp 100% previews, accurate Fit Page vs Fit Width (no 1.35x jump), smooth pinch-zoom, smooth interactive scrubber drag + thumbnail preview, and pixel-accurate text selection highlights across 0°/90°/180°/270° rotated pages.

@@ -9,10 +9,11 @@ import com.example.BuildConfig
  * to rebrand the application without altering `applicationId` (`com.aistudio.foliodesk.vkmqrx`)
  * or `namespace` (`com.example`).
  *
- * Note: "Papevia" is a proposed working brand name and is NOT claimed to be trademark-cleared.
+ * Note: "PageOrbit" is the final app name chosen by the developer; trademark clearance must be
+ * confirmed externally before public Play Store distribution.
  */
 object BrandIdentity {
-    const val PRODUCT_NAME = "Papevia"
+    const val PRODUCT_NAME = "PageOrbit"
     const val PRODUCT_SUBTITLE = "PDF & Document Studio"
     const val RELEASE_PHASE = "Phase 4"
     const val RELEASE_CHANNEL = "Early Access Preview"
@@ -29,8 +30,8 @@ object BrandIdentity {
 
     /**
      * Explicit external developer/publisher configuration values injected via Gradle properties
-     * (`-PpapeviaDeveloperDisplayName`, `-PpapeviaPrivacyContactEmail`, `-PpapeviaSupportEmail`,
-     * `-PpapeviaPublicPrivacyPolicyUrl`) or `.env`.
+     * (`-PpageorbitDeveloperDisplayName`, `-PpageorbitPrivacyContactEmail`, `-PpageorbitSupportEmail`,
+     * `-PpageorbitPublicPrivacyPolicyUrl`), environment variables, or `.env`.
      *
      * Never fabricated in source. Blank values are surfaced honestly as release blockers before
      * any Google Play early-access listing is published.

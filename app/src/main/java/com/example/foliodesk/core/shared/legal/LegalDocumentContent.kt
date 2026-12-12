@@ -64,7 +64,7 @@ data class OpenSourceAttribution(
 )
 
 /**
- * Audited, code-verified privacy, legal, data-handling, and attribution content for Papevia.
+ * Audited, code-verified privacy, legal, data-handling, and attribution content for PageOrbit.
  *
  * Every disclosure here maps directly to actual source code, AndroidManifest permissions,
  * `backup_rules.xml` / `data_extraction_rules.xml`, and active dependencies in `app/build.gradle.kts`.

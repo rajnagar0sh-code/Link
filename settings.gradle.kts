@@ -23,6 +23,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Papevia"
+rootProject.name = "PageOrbit"
 
 include(":app")

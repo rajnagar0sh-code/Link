@@ -37,7 +37,7 @@ class ExampleRobolectricTest {
     fun `app name matches centralized brand identity`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val appName = context.getString(R.string.app_name)
-        assertEquals("Papevia", appName)
+        assertEquals("PageOrbit", appName)
         assertEquals(com.example.foliodesk.presentation.brand.BrandIdentity.PRODUCT_NAME, appName)
     }
 

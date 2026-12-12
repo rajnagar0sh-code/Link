@@ -1,6 +1,6 @@
-# Papevia
+# PageOrbit
 
-**Papevia** (*PDF & Document Studio*) is an independent, local-first Android PDF reader, organizer, file converter, and on-device OCR utility built with Kotlin, Jetpack Compose, Material 3, Room, DataStore, PDFBox-Android, Android `PdfRenderer`, and Tesseract4Android.
+**PageOrbit** (*PDF & Document Studio*) is an independent, local-first Android PDF reader, organizer, file converter, and on-device OCR utility built with Kotlin, Jetpack Compose, Material 3, Room, DataStore, PDFBox-Android, Android `PdfRenderer`, and Tesseract4Android.
 
 - **Current Release:** Phase 4 (`0.4.0-dev`, `versionCode = 15`)
 - **Application ID:** `com.aistudio.foliodesk.vkmqrx` (preserved for upgrade continuity)
@@ -12,7 +12,7 @@
 ## Key Features
 
 ### Privacy, First-Launch Introduction & Rebuilt Settings (Phase 4)
-- **Unified `Papevia` Branding:** Centralized product identity in `BrandIdentity`, `strings.xml`, `metadata.json`, and `settings.gradle.kts` (trademark clearance pending external verification).
+- **Unified `PageOrbit` Branding:** Centralized product identity in `BrandIdentity`, `strings.xml`, `metadata.json`, and `settings.gradle.kts` (trademark clearance pending external verification).
 - **First-Launch Privacy Summary:** Transparently explains local processing, on-demand HTTPS `tessdata_fast` OCR pack downloads, app storage, and Android Backup exclusions before entering the workspace; persists acknowledged policy version and timestamp in DataStore; queues incoming external PDF `VIEW` intents safely until acknowledged.
 - **Offline Privacy & Legal Centre:** Full offline-readable Privacy Policy, Data Handling Summary, Terms of Use, Open-Source Licences (including SIL OFL 1.1 bundled font attributions), Contact & Support, and About screens — plus standalone mobile-first [`docs/privacy-policy.html`](docs/privacy-policy.html).
 - **Hardened Android Backup Rules:** `backup_rules.xml` and `data_extraction_rules.xml` exclude the Room database, processed outputs, temporary cache, and OCR models from cloud backup and device transfer while permitting only lightweight DataStore preferences.
@@ -77,8 +77,8 @@ Development builds never ship `versionName = "1.0"`. For a Play Console producti
 gradle :app:bundleRelease \
   -PfoliodeskReleaseMode=production \
   -PfoliodeskReleaseVersionCode=<PLAY_VERIFIED_CODE_GE_15> \
-  -PpapeviaDeveloperName="<DEVELOPER_DISPLAY_NAME>" \
-  -PpapeviaPrivacyEmail="<PRIVACY_EMAIL>" \
-  -PpapeviaSupportEmail="<SUPPORT_EMAIL>" \
-  -PpapeviaPrivacyPolicyUrl="https://<PUBLIC_HTTPS_POLICY_URL>"
+  -PpageorbitDeveloperDisplayName="<DEVELOPER_DISPLAY_NAME>" \
+  -PpageorbitPrivacyContactEmail="<PRIVACY_EMAIL>" \
+  -PpageorbitSupportEmail="<SUPPORT_EMAIL>" \
+  -PpageorbitPublicPrivacyPolicyUrl="https://<PUBLIC_HTTPS_POLICY_URL>"
 ```

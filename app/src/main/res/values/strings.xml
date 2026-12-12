@@ -1,6 +1,6 @@
 <resources>
     <!-- Centralized Product Branding (update alongside BrandIdentity.kt, metadata.json, and settings.gradle.kts) -->
-    <string name="app_name">Papevia</string>
+    <string name="app_name">PageOrbit</string>
     <string name="app_tagline">PDF &amp; Document Studio</string>
 
     <!-- Navigation -->
@@ -72,9 +72,9 @@
     <string name="workflows_phase_notice">Save a sequence of document tools for future use and review your recent jobs here. Automatic multi-step execution is not available yet.</string>
 
     <!-- First-Launch Privacy Introduction -->
-    <string name="first_launch_welcome_title">Welcome to Papevia</string>
+    <string name="first_launch_welcome_title">Welcome to PageOrbit</string>
     <string name="first_launch_welcome_subtitle">Local-first PDF &amp; Document Studio</string>
-    <string name="first_launch_summary_lead">Before you begin, here is how Papevia handles your files and device storage:</string>
+    <string name="first_launch_summary_lead">Before you begin, here is how PageOrbit handles your files and device storage:</string>
     <string name="first_launch_point_local_title">Local document processing</string>
     <string name="first_launch_point_local_body">Viewing, organizing, converting, and OCR run locally on your device. Your documents are never uploaded to an app-operated server, and original files are never modified.</string>
     <string name="first_launch_point_ocr_title">On-demand OCR language packs</string>
@@ -83,7 +83,7 @@
     <string name="first_launch_point_storage_body">Preferences, Library references, job history, blueprints, and downloaded OCR packs stay in app storage. Android Backup is configured to exclude your documents, Library database, exports, and OCR packs; only lightweight preferences may be backed up by Android if enabled on your device.</string>
     <string name="first_launch_read_policy">Read Full Privacy Policy</string>
     <string name="first_launch_continue">Continue</string>
-    <string name="first_launch_ack_note">Continuing acknowledges that you have reviewed how Papevia handles your files. No extra permissions or advertising consent are requested.</string>
+    <string name="first_launch_ack_note">Continuing acknowledges that you have reviewed how PageOrbit handles your files. No extra permissions or advertising consent are requested.</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
@@ -116,7 +116,7 @@
     <string name="settings_clear_activity">Clear recent activity log</string>
     <string name="settings_clear_activity_desc">Clear recorded workspace activity entries</string>
     <string name="settings_clear_library">Clear Library references</string>
-    <string name="settings_clear_library_desc">Removes references from Papevia only — original files on your device are never deleted</string>
+    <string name="settings_clear_library_desc">Removes references from PageOrbit only — original files on your device are never deleted</string>
     <string name="settings_reset_settings">Reset Settings</string>
     <string name="settings_reset_settings_desc">Restore Appearance and PDF Reader preferences to defaults while keeping documents, exports, OCR packs, and workflows</string>
 

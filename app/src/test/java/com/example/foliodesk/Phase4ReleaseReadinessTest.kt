@@ -101,9 +101,9 @@ class Phase4ReleaseReadinessTest {
 
     @Test
     fun brandingVersioningToolCountsHandwritingAndPermissionsMeetPhase4Gate() {
-        // Unified Papevia branding & Phase 4 versioning while preserving applicationId
-        assertEquals("Papevia", BrandIdentity.PRODUCT_NAME)
-        assertEquals("Papevia", context.getString(R.string.app_name))
+        // Unified PageOrbit branding & Phase 4 versioning while preserving applicationId
+        assertEquals("PageOrbit", BrandIdentity.PRODUCT_NAME)
+        assertEquals("PageOrbit", context.getString(R.string.app_name))
         assertEquals("PDF & Document Studio", BrandIdentity.PRODUCT_SUBTITLE)
         assertEquals("Phase 4", BrandIdentity.RELEASE_PHASE)
         assertEquals("0.4.0-dev", BrandIdentity.VERSION_LABEL)
@@ -181,13 +181,13 @@ class Phase4ReleaseReadinessTest {
         val policyHtmlFile = File(projectRoot, "docs/privacy-policy.html")
         assertTrue("docs/privacy-policy.html must exist", policyHtmlFile.exists())
         val policyHtml = policyHtmlFile.readText()
-        assertTrue(policyHtml.contains("Papevia Privacy Policy"))
+        assertTrue(policyHtml.contains("PageOrbit Privacy Policy"))
         assertTrue(policyHtml.contains("com.aistudio.foliodesk.vkmqrx"))
         assertFalse("Public policy HTML must not depend on JavaScript", policyHtml.contains("<script", ignoreCase = true))
 
-        // metadata.json synced to Papevia and preserves server-side capability
+        // metadata.json synced to PageOrbit and preserves server-side capability
         val metadataJson = File(projectRoot, "metadata.json").readText()
-        assertTrue(metadataJson.contains(""""name": "Papevia""""))
+        assertTrue(metadataJson.contains(""""name": "PageOrbit""""))
         assertTrue(metadataJson.contains("MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"))
     }
 
@@ -199,9 +199,9 @@ class Phase4ReleaseReadinessTest {
         val scannedPdf = createScannedImagePdf("orig_scan.pdf")
         val jpgFile = createTestImage("orig_photo.jpg", Bitmap.CompressFormat.JPEG)
         val pngFile = createTestImage("orig_graphic.png", Bitmap.CompressFormat.PNG)
-        val txtFile = File(workDir, "orig_note.txt").apply { writeText("Papevia UTF-8 verification text.\nLine two.") }
+        val txtFile = File(workDir, "orig_note.txt").apply { writeText("PageOrbit UTF-8 verification text.\nLine two.") }
         val htmlFile = File(workDir, "orig_page.html").apply {
-            writeText("<html><body><h1>Papevia Report</h1><p>Safe offline HTML.</p><script>bad()</script></body></html>")
+            writeText("<html><body><h1>PageOrbit Report</h1><p>Safe offline HTML.</p><script>bad()</script></body></html>")
         }
 
         // Snapshot original byte arrays to guarantee non-destructive handling
@@ -444,7 +444,7 @@ class Phase4ReleaseReadinessTest {
             )
             override suspend fun recognizePage(request: OcrProcessingRequest): OcrProcessingResult {
                 val word = OcrTextWord(
-                    text = "PapeviaVerified",
+                    text = "PageOrbitVerified",
                     boundingBox = OcrBoundingBox(0.12f, 0.12f, 0.45f, 0.18f),
                     confidence = 96f,
                     lineIndex = 0
@@ -452,9 +452,9 @@ class Phase4ReleaseReadinessTest {
                 return OcrProcessingResult.Success(
                     OcrPageResult(
                         pageIndex = request.pageIndex,
-                        fullText = "PapeviaVerified",
+                        fullText = "PageOrbitVerified",
                         words = listOf(word),
-                        lines = listOf(OcrTextLine(0, "PapeviaVerified", word.boundingBox, listOf(word))),
+                        lines = listOf(OcrTextLine(0, "PageOrbitVerified", word.boundingBox, listOf(word))),
                         averageConfidence = 96f,
                         detectedScripts = listOf(OcrDetectedScript("Latin", 96f, "eng")),
                         appliedModelCodes = request.models.map { it.code }

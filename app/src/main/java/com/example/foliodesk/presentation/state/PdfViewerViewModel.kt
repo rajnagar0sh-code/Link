@@ -2024,7 +2024,7 @@ class PdfViewerViewModel(
 
     fun printDocument(activityContext: Context) {
         val current = _uiState.value as? PdfViewerUiState.Ready ?: return
-        val docName = current.document?.metadata?.fileName ?: "Papevia_Document.pdf"
+        val docName = current.document?.metadata?.fileName ?: "PageOrbit_Document.pdf"
         val printResult = container.pdfWorkspaceActions.printPdfDocument(
             activityContext = activityContext,
             uriReference = current.uriReference,

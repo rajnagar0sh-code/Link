@@ -1,14 +1,14 @@
-# Papevia — Google Play Store Listing, Data Safety & Early Access Preparation
+# PageOrbit — Google Play Store Listing, Data Safety & Early Access Preparation
 
 > **IMPORTANT TRADEMARK & PUBLISHER NOTICE:**
-> - **Brand name (`Papevia`):** Chosen for product consistency in Phase 4. **Trademark clearance has NOT been performed** and must be verified externally before public Play Store publication.
-> - **External publisher details required before Play Store submission:** Developer display name, verified privacy contact email, support email, and a live public HTTPS URL hosting `docs/privacy-policy.html` (for example via GitHub Pages) must be configured via Gradle properties (`-PpapeviaDeveloperName`, `-PpapeviaPrivacyEmail`, `-PpapeviaSupportEmail`, `-PpapeviaPrivacyPolicyUrl`) or matching environment variables before building the Play release AAB.
+> - **Brand name (`PageOrbit`):** Chosen as the final app name. **Trademark clearance has NOT been performed** and must be verified externally before public Play Store publication.
+> - **External publisher details required before Play Store submission:** Developer display name, verified privacy contact email, support email, and a live public HTTPS URL hosting `docs/privacy-policy.html` (for example via GitHub Pages) must be configured via Gradle properties (`-PpageorbitDeveloperDisplayName`, `-PpageorbitPrivacyContactEmail`, `-PpageorbitSupportEmail`, `-PpageorbitPublicPrivacyPolicyUrl`) or matching environment variables before building the Play release AAB.
 
 ---
 
 ## 1. Play Store Listing Draft
 
-- **App Title (<= 30 chars):** `Papevia` (7 characters — compliant, no emojis, no ALL CAPS, no buzzwords)
+- **App Title (<= 30 chars):** `PageOrbit` (9 characters — compliant, no emojis, no ALL CAPS, no buzzwords)
 - **Short Description (<= 80 chars):**
   `Local-first PDF reader, page organizer, file converter, and offline OCR studio.` (79 characters)
 - **Category:** Productivity
@@ -19,7 +19,7 @@
 
 ### Full Description (Strictly Advertises Only Verified `AVAILABLE` Capabilities)
 
-> **Papevia — PDF & Document Studio**
+> **PageOrbit — PDF & Document Studio**
 >
 > Read, organize, convert, and run printed-text OCR on your documents directly on your Android device — without creating an account or uploading your files to an app server.
 >
@@ -65,7 +65,7 @@
 ## 2. Graphic & Store Asset Specifications (To Produce Before Production Launch)
 
 - **App Icon:** 512 × 512 px 32-bit PNG (alpha), exported from custom adaptive icon (`ic_foliodesk_foreground` + background).
-- **Feature Graphic:** 1024 × 500 px PNG/JPEG showing Papevia brand mark and key local PDF workflows.
+- **Feature Graphic:** 1024 × 500 px PNG/JPEG showing PageOrbit brand mark and key local PDF workflows.
 - **Phone Screenshots (minimum 2, recommended 6–8, 16:9 or 9:16, 1080px+):**
   1. Home workspace with 16 available tools & search
   2. PDF Viewer in Continuous Vertical / Two-Page Spread with interactive page scrubber & text selection
@@ -118,10 +118,10 @@ Audited directly from `AndroidManifest.xml`, `app/build.gradle.kts`, `backup_rul
     gradle :app:bundleRelease \
       -PfoliodeskReleaseMode=production \
       -PfoliodeskReleaseVersionCode=<PLAY_MONOTONIC_VERSION_CODE_GE_15> \
-      -PpapeviaDeveloperName="<VERIFIED_PUBLISHER_NAME>" \
-      -PpapeviaPrivacyEmail="<VERIFIED_PRIVACY_EMAIL>" \
-      -PpapeviaSupportEmail="<VERIFIED_SUPPORT_EMAIL>" \
-      -PpapeviaPrivacyPolicyUrl="https://<VERIFIED_PUBLIC_HTTPS_URL>/privacy-policy.html"
+      -PpageorbitDeveloperDisplayName="<VERIFIED_PUBLISHER_NAME>" \
+      -PpageorbitPrivacyContactEmail="<VERIFIED_PRIVACY_EMAIL>" \
+      -PpageorbitSupportEmail="<VERIFIED_SUPPORT_EMAIL>" \
+      -PpageorbitPublicPrivacyPolicyUrl="https://<VERIFIED_PUBLIC_HTTPS_URL>/privacy-policy.html"
     ```
 
 ### Signed Release AAB & Keystore Security (GitHub Actions)
@@ -130,5 +130,5 @@ Audited directly from `AndroidManifest.xml`, `app/build.gradle.kts`, `backup_rul
   - `UPLOAD_KEYSTORE_BASE64` — base64-encoded JKS/PKCS12 upload keystore
   - `UPLOAD_STORE_PASSWORD` — keystore password
   - `UPLOAD_KEY_PASSWORD` — key password (alias `upload`, matching `app/build.gradle.kts`)
-  - Optional publisher release variables/secrets: `PAPEVIA_DEVELOPER_NAME`, `PAPEVIA_PRIVACY_EMAIL`, `PAPEVIA_SUPPORT_EMAIL`, `PAPEVIA_PRIVACY_POLICY_URL`
+  - Optional publisher release variables/secrets: `PAGEORBIT_DEVELOPER_NAME`, `PAGEORBIT_PRIVACY_EMAIL`, `PAGEORBIT_SUPPORT_EMAIL`, `PAGEORBIT_PRIVACY_POLICY_URL`
 - Keep `debug.keystore` and `debug.keystore.base64` untouched for development debug APKs.

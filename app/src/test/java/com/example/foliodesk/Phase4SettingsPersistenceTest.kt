@@ -167,7 +167,7 @@ class Phase4SettingsPersistenceTest {
             FolioDeskTheme {
                 PrivacyLegalDetailScreen(
                     page = LegalDocumentPage.PRIVACY_POLICY,
-                    publicPrivacyPolicyUrl = "https://papevia.app/privacy-policy.html",
+                    publicPrivacyPolicyUrl = "https://pageorbit.app/privacy-policy.html",
                     onNavigateBack = {},
                     onOpenExternalUrl = { openedUrl = it }
                 )
@@ -176,15 +176,15 @@ class Phase4SettingsPersistenceTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("legal_open_external_policy_button").assertIsDisplayed()
         composeRule.onNodeWithTag("legal_open_external_policy_button").performClick()
-        assertEquals("https://papevia.app/privacy-policy.html", openedUrl)
+        assertEquals("https://pageorbit.app/privacy-policy.html", openedUrl)
 
         // Validator strictly rejects blank, http, localhost, example.com, or placeholder URLs
         assertFalse(BrandIdentity.isValidPublicHttpsUrl(""))
-        assertFalse(BrandIdentity.isValidPublicHttpsUrl("http://papevia.app/privacy"))
+        assertFalse(BrandIdentity.isValidPublicHttpsUrl("http://pageorbit.app/privacy"))
         assertFalse(BrandIdentity.isValidPublicHttpsUrl("https://localhost/privacy"))
         assertFalse(BrandIdentity.isValidPublicHttpsUrl("https://example.com/privacy"))
-        assertFalse(BrandIdentity.isValidPublicHttpsUrl("https://papevia.app/TODO"))
-        assertTrue(BrandIdentity.isValidPublicHttpsUrl("https://rajnagar0sh-code.github.io/papevia/privacy-policy.html"))
+        assertFalse(BrandIdentity.isValidPublicHttpsUrl("https://pageorbit.app/TODO"))
+        assertTrue(BrandIdentity.isValidPublicHttpsUrl("https://rajnagar0sh-code.github.io/pageorbit/privacy-policy.html"))
     }
 
     @Test

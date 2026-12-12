@@ -1,5 +1,5 @@
 {
-  "name": "Papevia",
+  "name": "PageOrbit",
   "description": "Local-first Android PDF & Document Studio with PDF viewer, core PDF tools, offline file conversions, and on-demand OCR language models.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

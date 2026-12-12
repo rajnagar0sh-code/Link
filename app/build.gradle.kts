@@ -31,19 +31,30 @@ fun escapeBuildConfigString(value: String): String =
   value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "")
 
 val developerDisplayNameConfig: String =
-  ((findProperty("papeviaDeveloperDisplayName") as? String)
+  ((findProperty("pageorbitDeveloperDisplayName") as? String)
+    ?: (findProperty("pageorbitDeveloperName") as? String)
+    ?: (findProperty("papeviaDeveloperDisplayName") as? String)
+    ?: System.getenv("PAGEORBIT_DEVELOPER_NAME")
     ?: System.getenv("DEVELOPER_DISPLAY_NAME")
     ?: "").trim()
 val privacyContactEmailConfig: String =
-  ((findProperty("papeviaPrivacyContactEmail") as? String)
+  ((findProperty("pageorbitPrivacyContactEmail") as? String)
+    ?: (findProperty("pageorbitPrivacyEmail") as? String)
+    ?: (findProperty("papeviaPrivacyContactEmail") as? String)
+    ?: System.getenv("PAGEORBIT_PRIVACY_EMAIL")
     ?: System.getenv("PRIVACY_CONTACT_EMAIL")
     ?: "").trim()
 val supportEmailConfig: String =
-  ((findProperty("papeviaSupportEmail") as? String)
+  ((findProperty("pageorbitSupportEmail") as? String)
+    ?: (findProperty("papeviaSupportEmail") as? String)
+    ?: System.getenv("PAGEORBIT_SUPPORT_EMAIL")
     ?: System.getenv("SUPPORT_EMAIL")
     ?: "").trim()
 val publicPrivacyPolicyUrlConfig: String =
-  ((findProperty("papeviaPublicPrivacyPolicyUrl") as? String)
+  ((findProperty("pageorbitPublicPrivacyPolicyUrl") as? String)
+    ?: (findProperty("pageorbitPrivacyPolicyUrl") as? String)
+    ?: (findProperty("papeviaPublicPrivacyPolicyUrl") as? String)
+    ?: System.getenv("PAGEORBIT_PRIVACY_POLICY_URL")
     ?: System.getenv("PUBLIC_PRIVACY_POLICY_URL")
     ?: "").trim()
 
@@ -111,7 +122,8 @@ android {
     unitTests {
       isIncludeAndroidResources = true
       all {
-        it.maxHeapSize = "1536m"
+        it.maxHeapSize = "2048m"
+        it.forkEvery = 8L
         it.systemProperty(
           "robolectric.dependency.repo.url",
           "https://maven-central.storage-download.googleapis.com/maven2"

@@ -535,7 +535,7 @@ fun SettingsScreen(
             )
             SettingsConfirmAction.CLEAR_LIBRARY_REFERENCES -> Triple(
                 "Clear Library references?",
-                "Removes all document references from Papevia's Library list. Original files stored on your device are never deleted.",
+                "Removes all document references from PageOrbit's Library list. Original files stored on your device are never deleted.",
                 "Clear References"
             )
             SettingsConfirmAction.RESET_SETTINGS -> Triple(

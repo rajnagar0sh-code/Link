@@ -299,10 +299,10 @@ object GlyphlessUnicodeTtfBuilder {
     private fun buildNameTable(fontNameSuffix: String = ""): ByteArray {
         val cleanSuffix = fontNameSuffix.filter { it.isLetterOrDigit() }.take(12)
         val records = listOf(
-            1 to if (cleanSuffix.isEmpty()) "Papevia OCR" else "Papevia OCR $cleanSuffix",
+            1 to if (cleanSuffix.isEmpty()) "PageOrbit OCR" else "PageOrbit OCR $cleanSuffix",
             2 to "Regular",
-            4 to if (cleanSuffix.isEmpty()) "Papevia OCR Invisible" else "Papevia OCR Invisible $cleanSuffix",
-            6 to "PapeviaOcrInvisible$cleanSuffix"
+            4 to if (cleanSuffix.isEmpty()) "PageOrbit OCR Invisible" else "PageOrbit OCR Invisible $cleanSuffix",
+            6 to "PageOrbitOcrInvisible$cleanSuffix"
         )
         val encodedStrings = records.map { (id, value) ->
             id to value.toByteArray(StandardCharsets.UTF_16BE)
