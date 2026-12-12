@@ -1,6 +1,6 @@
 {
-  "name": "Project P",
-  "description": "Independent cross-platform-ready PDF and document workspace foundation with modular architecture, central tool registry, Storage Access Framework file management, and PDF viewer.",
+  "name": "Papevia",
+  "description": "Local-first Android PDF & Document Studio with PDF viewer, core PDF tools, offline file conversions, and on-demand OCR language models.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -2,6 +2,7 @@ package com.example.foliodesk
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import com.example.MainActivity
@@ -20,7 +21,18 @@ class ResponsiveLayoutRobolectricTest {
 
     @Test
     fun `expanded tablet screen uses NavigationRail and navigates cleanly`() {
-        composeRule.waitForIdle()
+        composeRule.waitUntil(timeoutMillis = 8_000L) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            composeRule.onAllNodesWithTag("first_launch_continue_button").fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodesWithTag("side_navigation_rail").fetchSemanticsNodes().isNotEmpty()
+        }
+        if (composeRule.onAllNodesWithTag("first_launch_continue_button").fetchSemanticsNodes().isNotEmpty()) {
+            composeRule.onNodeWithTag("first_launch_continue_button").performClick()
+            composeRule.waitUntil(timeoutMillis = 8_000L) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                composeRule.onAllNodesWithTag("side_navigation_rail").fetchSemanticsNodes().isNotEmpty()
+            }
+        }
         composeRule.onNodeWithTag("side_navigation_rail").assertIsDisplayed()
 
         composeRule.onNodeWithTag("nav_rail_library").performClick()

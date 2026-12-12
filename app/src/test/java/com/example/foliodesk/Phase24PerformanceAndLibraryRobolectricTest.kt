@@ -102,7 +102,7 @@ class Phase24PerformanceAndLibraryRobolectricTest {
 
     @Test
     fun `viewport supports 8x zoom with focal-point anchoring and progressive visible tile grid`() {
-        assertEquals("Phase 3.3.1", BrandIdentity.RELEASE_PHASE)
+        assertEquals("Phase 4", BrandIdentity.RELEASE_PHASE)
         assertEquals(8.0f, PdfViewportCalculator.MAX_ZOOM, 0.001f)
         assertEquals(800, PdfViewportCalculator.zoomPercentage(PdfViewportCalculator.MAX_ZOOM))
 
@@ -407,6 +407,12 @@ class Phase24PerformanceAndLibraryRobolectricTest {
             )
         }
 
+        runBlocking {
+            container.preferencesRepository.acknowledgePrivacyPolicy(
+                BrandIdentity.PRIVACY_POLICY_VERSION,
+                System.currentTimeMillis()
+            )
+        }
         composeRule.setContent {
             FolioDeskApp(container = container)
         }

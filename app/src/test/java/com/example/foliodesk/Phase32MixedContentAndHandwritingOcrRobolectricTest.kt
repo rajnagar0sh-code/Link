@@ -292,10 +292,10 @@ class Phase32MixedContentAndHandwritingOcrRobolectricTest {
 
     @Test
     fun `versioning matches Phase 3_2 dev release and keeps 16 available and 37 planned tools unchanged`() {
-        assertEquals("Phase 3.3.1", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.3.1-dev", BrandIdentity.VERSION_LABEL)
-        assertEquals("0.3.3.1-dev", BuildConfig.VERSION_NAME)
-        assertEquals(14, BuildConfig.VERSION_CODE)
+        assertEquals("Phase 4", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.4.0-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("0.4.0-dev", BuildConfig.VERSION_NAME)
+        assertEquals(15, BuildConfig.VERSION_CODE)
 
         val tools = Phase1ToolCatalog.entries
         assertEquals(53, tools.size)

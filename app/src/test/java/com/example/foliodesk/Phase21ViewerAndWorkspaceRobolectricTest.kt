@@ -605,6 +605,10 @@ class Phase21ViewerAndWorkspaceRobolectricTest {
         )
 
         runBlocking {
+            container.preferencesRepository.acknowledgePrivacyPolicy(
+                com.example.foliodesk.presentation.brand.BrandIdentity.PRIVACY_POLICY_VERSION,
+                System.currentTimeMillis()
+            )
             container.documentRepository.observeDocuments().first().forEach { existing ->
                 container.documentRepository.removeDocumentReference(existing.id)
             }

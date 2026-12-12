@@ -5,6 +5,7 @@ import android.graphics.pdf.PdfDocument
 import android.net.Uri
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -36,13 +37,24 @@ class ExampleRobolectricTest {
     fun `app name matches centralized brand identity`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val appName = context.getString(R.string.app_name)
-        assertEquals("Project P", appName)
+        assertEquals("Papevia", appName)
         assertEquals(com.example.foliodesk.presentation.brand.BrandIdentity.PRODUCT_NAME, appName)
     }
 
     @Test
     fun `navigation tabs, universal search, and theme selector work end to end`() {
-        composeRule.waitForIdle()
+        composeRule.waitUntil(timeoutMillis = 8_000L) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            composeRule.onAllNodesWithTag("first_launch_continue_button").fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodesWithTag("home_universal_search_bar").fetchSemanticsNodes().isNotEmpty()
+        }
+        if (composeRule.onAllNodesWithTag("first_launch_continue_button").fetchSemanticsNodes().isNotEmpty()) {
+            composeRule.onNodeWithTag("first_launch_continue_button").performClick()
+            composeRule.waitUntil(timeoutMillis = 8_000L) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                composeRule.onAllNodesWithTag("home_universal_search_bar").fetchSemanticsNodes().isNotEmpty()
+            }
+        }
 
         // Home screen renders universal search trigger and category strip
         composeRule.onNodeWithTag("home_universal_search_bar").assertIsDisplayed()

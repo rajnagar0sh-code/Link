@@ -13,19 +13,39 @@ val resolvedVersionCode: Int =
   if (foliodeskReleaseMode == "production") {
     val rawCode = (findProperty("foliodeskReleaseVersionCode") as? String)?.trim()
     val parsed = rawCode?.toIntOrNull()
-    require(parsed != null && parsed >= 14) {
-      "Production builds (-PfoliodeskReleaseMode=production) require an explicit Play Console verified -PfoliodeskReleaseVersionCode=<N> (>= 14)."
+    require(parsed != null && parsed >= 15) {
+      "Production builds (-PfoliodeskReleaseMode=production) require an explicit Play Console verified -PfoliodeskReleaseVersionCode=<N> (>= 15)."
     }
     parsed
   } else {
-    14
+    15
   }
 val resolvedVersionName: String =
   if (foliodeskReleaseMode == "production") {
     (findProperty("foliodeskReleaseVersionName") as? String)?.trim()?.takeIf { it.isNotEmpty() } ?: "1.0"
   } else {
-    "0.3.3.1-dev"
+    "0.4.0-dev"
   }
+
+fun escapeBuildConfigString(value: String): String =
+  value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "")
+
+val developerDisplayNameConfig: String =
+  ((findProperty("papeviaDeveloperDisplayName") as? String)
+    ?: System.getenv("DEVELOPER_DISPLAY_NAME")
+    ?: "").trim()
+val privacyContactEmailConfig: String =
+  ((findProperty("papeviaPrivacyContactEmail") as? String)
+    ?: System.getenv("PRIVACY_CONTACT_EMAIL")
+    ?: "").trim()
+val supportEmailConfig: String =
+  ((findProperty("papeviaSupportEmail") as? String)
+    ?: System.getenv("SUPPORT_EMAIL")
+    ?: "").trim()
+val publicPrivacyPolicyUrlConfig: String =
+  ((findProperty("papeviaPublicPrivacyPolicyUrl") as? String)
+    ?: System.getenv("PUBLIC_PRIVACY_POLICY_URL")
+    ?: "").trim()
 
 android {
   namespace = "com.example"
@@ -37,6 +57,11 @@ android {
     targetSdk = 36
     versionCode = resolvedVersionCode
     versionName = resolvedVersionName
+
+    buildConfigField("String", "DEVELOPER_DISPLAY_NAME", "\"${escapeBuildConfigString(developerDisplayNameConfig)}\"")
+    buildConfigField("String", "PRIVACY_CONTACT_EMAIL", "\"${escapeBuildConfigString(privacyContactEmailConfig)}\"")
+    buildConfigField("String", "SUPPORT_EMAIL", "\"${escapeBuildConfigString(supportEmailConfig)}\"")
+    buildConfigField("String", "PUBLIC_PRIVACY_POLICY_URL", "\"${escapeBuildConfigString(publicPrivacyPolicyUrlConfig)}\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

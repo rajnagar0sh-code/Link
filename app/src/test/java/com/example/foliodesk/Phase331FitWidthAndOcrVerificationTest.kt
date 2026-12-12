@@ -155,10 +155,10 @@ class Phase331FitWidthAndOcrVerificationTest {
 
     @Test
     fun `versioning matches Phase 3_3_1 and preserves applicationId, 53-tool catalog, and honest handwriting status`() {
-        assertEquals("Phase 3.3.1", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.3.1-dev", BrandIdentity.VERSION_LABEL)
-        assertEquals("0.3.3.1-dev", BuildConfig.VERSION_NAME)
-        assertEquals(14, BuildConfig.VERSION_CODE)
+        assertEquals("Phase 4", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.4.0-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("0.4.0-dev", BuildConfig.VERSION_NAME)
+        assertEquals(15, BuildConfig.VERSION_CODE)
         assertEquals("com.aistudio.foliodesk.vkmqrx", BuildConfig.APPLICATION_ID)
 
         val tools = Phase1ToolCatalog.entries

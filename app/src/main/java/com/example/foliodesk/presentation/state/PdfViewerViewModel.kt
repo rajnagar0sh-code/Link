@@ -59,6 +59,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -586,6 +587,14 @@ class PdfViewerViewModel(
                     val firstGeom = geometries.firstOrNull()
                         ?: PdfPageGeometry(pageIndex = 0, widthPoints = 595, heightPoints = 842)
                     val annotateTool = container.toolRegistry.getById(Phase1ToolCatalog.TOOL_ANNOTATE_PDF)
+                    val savedPrefs = runCatching {
+                        container.preferencesRepository.observePreferences().first()
+                    }.getOrNull()
+                    val initialFitMode = if (savedPrefs?.defaultPdfFitMode == PdfFitMode.FIT_WIDTH) {
+                        PdfFitMode.FIT_WIDTH
+                    } else {
+                        PdfFitMode.FIT_PAGE
+                    }
 
                     val draftReady = PdfViewerUiState.Ready(
                         document = updatedDoc,
@@ -608,7 +617,7 @@ class PdfViewerViewModel(
                         pageCropSignature = firstGeom.cropSignature,
                         zoomScale = PdfViewportCalculator.DEFAULT_ZOOM,
                         displayZoomScale = PdfViewportCalculator.DEFAULT_ZOOM,
-                        fitMode = PdfFitMode.FIT_PAGE,
+                        fitMode = initialFitMode,
                         panOffset = PdfPanOffset.Zero,
                         displayPanOffset = PdfPanOffset.Zero,
                         panBounds = PdfPanBounds(0f, 0f, 0f, 0f, 0f, 0f),
@@ -618,14 +627,29 @@ class PdfViewerViewModel(
                     )
                     val initialMetrics = buildLayoutMetrics(draftReady)
                     zoomCoordinator.updateLayoutMetrics(initialMetrics)
-                    zoomCoordinator.syncImmediate(PdfViewportCalculator.DEFAULT_ZOOM, PdfPanOffset.Zero)
+                    val (initialZoom, initialPan) = if (initialFitMode == PdfFitMode.FIT_WIDTH) {
+                        val fitTarget = PdfViewportCalculator.calculateFitWidthTarget(
+                            metrics = initialMetrics,
+                            focusPageIndex = 0
+                        )
+                        fitTarget.zoomScale to fitTarget.panOffset
+                    } else {
+                        PdfViewportCalculator.DEFAULT_ZOOM to PdfPanOffset.Zero
+                    }
+                    zoomCoordinator.syncImmediate(initialZoom, initialPan)
                     val initialBounds = PdfFocalZoomMath.computeCrossAxisPanBounds(
                         metrics = initialMetrics,
-                        zoomScale = PdfViewportCalculator.DEFAULT_ZOOM,
+                        zoomScale = initialZoom,
                         focusPageIndex = 0
                     )
 
-                    _uiState.value = draftReady.copy(panBounds = initialBounds)
+                    _uiState.value = draftReady.copy(
+                        zoomScale = initialZoom,
+                        displayZoomScale = initialZoom,
+                        panOffset = initialPan,
+                        displayPanOffset = initialPan,
+                        panBounds = initialBounds
+                    )
 
                     val initialVisible = computeExpectedVisiblePagesForLayout(
                         mode = activeLayoutMode,
@@ -2000,7 +2024,7 @@ class PdfViewerViewModel(
 
     fun printDocument(activityContext: Context) {
         val current = _uiState.value as? PdfViewerUiState.Ready ?: return
-        val docName = current.document?.metadata?.fileName ?: "ProjectP_Document.pdf"
+        val docName = current.document?.metadata?.fileName ?: "Papevia_Document.pdf"
         val printResult = container.pdfWorkspaceActions.printPdfDocument(
             activityContext = activityContext,
             uriReference = current.uriReference,

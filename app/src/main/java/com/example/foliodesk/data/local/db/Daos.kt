@@ -41,6 +41,9 @@ interface DocumentDao {
 
     @Query("DELETE FROM documents WHERE id = :id")
     suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM documents")
+    suspend fun clearAll()
 }
 
 @Dao
@@ -101,4 +104,7 @@ interface ActivityDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entity: ActivityEntity)
+
+    @Query("DELETE FROM workspace_activity")
+    suspend fun clearAll()
 }

@@ -1,4 +1,4 @@
-name: Publish Latest APK & Source Build
+name: Publish Latest APK, Verification & Release AAB
 
 on:
   push:
@@ -11,6 +11,21 @@ on:
         required: false
         default: false
         type: boolean
+      build_release_aab:
+        description: "Build signed Play Store release AAB (requires UPLOAD_KEYSTORE_BASE64, UPLOAD_STORE_PASSWORD, UPLOAD_KEY_PASSWORD secrets)"
+        required: false
+        default: true
+        type: boolean
+      release_mode:
+        description: "Release versioning mode ('dev' or 'production')"
+        required: false
+        default: "dev"
+        type: string
+      release_version_code:
+        description: "Explicit monotonic versionCode (>= 15) when release_mode is 'production'"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -21,7 +36,7 @@ concurrency:
 
 jobs:
   build-and-publish:
-    name: Build APK & Update Latest Release
+    name: Test, Lint, Build APK & Optional Signed AAB
     runs-on: ubuntu-latest
 
     steps:
@@ -83,17 +98,36 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: foliodesk-unit-test-reports
+          name: papevia-unit-test-reports
           path: |
             app/build/test-results/testDebugUnitTest/
             app/build/reports/tests/testDebugUnitTest/
           if-no-files-found: warn
           retention-days: 14
 
+      - name: Run Android Lint
+        run: gradle :app:lintDebug --no-daemon --no-configuration-cache
+
+      - name: Upload Android Lint Reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: papevia-lint-reports
+          path: |
+            app/build/reports/lint-results-debug.html
+            app/build/reports/lint-results-debug.xml
+          if-no-files-found: warn
+          retention-days: 14
+
       - name: Build Debug APK
+        env:
+          PAPEVIA_DEVELOPER_NAME: ${{ secrets.PAPEVIA_DEVELOPER_NAME }}
+          PAPEVIA_PRIVACY_EMAIL: ${{ secrets.PAPEVIA_PRIVACY_EMAIL }}
+          PAPEVIA_SUPPORT_EMAIL: ${{ secrets.PAPEVIA_SUPPORT_EMAIL }}
+          PAPEVIA_PRIVACY_POLICY_URL: ${{ secrets.PAPEVIA_PRIVACY_POLICY_URL }}
         run: gradle :app:assembleDebug --no-daemon --no-configuration-cache
 
-      - name: Prepare latest APK and source ZIP artifacts
+      - name: Verify Debug APK Metadata & Package Artifacts
         id: package
         shell: bash
         run: |
@@ -103,34 +137,100 @@ jobs:
           APK_SRC="app/build/outputs/apk/debug/app-debug.apk"
           META_SRC="app/build/outputs/apk/debug/output-metadata.json"
 
-          if [ ! -f "$APK_SRC" ]; then
-            echo "ERROR: Built APK not found at $APK_SRC"
+          if [ ! -f "$APK_SRC" ] || [ ! -f "$META_SRC" ]; then
+            echo "ERROR: Built APK or output-metadata.json not found"
             exit 1
           fi
 
-          VERSION_NAME=$(python3 -c 'import json; d=json.load(open("app/build/outputs/apk/debug/output-metadata.json")); print(d["elements"][0]["versionName"])' 2>/dev/null || echo "dev")
-          VERSION_CODE=$(python3 -c 'import json; d=json.load(open("app/build/outputs/apk/debug/output-metadata.json")); print(d["elements"][0]["versionCode"])' 2>/dev/null || echo "0")
+          APP_ID=$(python3 -c 'import json; d=json.load(open("app/build/outputs/apk/debug/output-metadata.json")); print(d["applicationId"])')
+          VERSION_NAME=$(python3 -c 'import json; d=json.load(open("app/build/outputs/apk/debug/output-metadata.json")); print(d["elements"][0]["versionName"])')
+          VERSION_CODE=$(python3 -c 'import json; d=json.load(open("app/build/outputs/apk/debug/output-metadata.json")); print(d["elements"][0]["versionCode"])')
 
-          cp "$APK_SRC" "release_assets/foliodesk-${VERSION_NAME}-vc${VERSION_CODE}-debug.apk"
-          cp "$APK_SRC" "release_assets/foliodesk-latest-debug.apk"
-          if [ -f "$META_SRC" ]; then
-            cp "$META_SRC" "release_assets/output-metadata.json"
+          if [ "$APP_ID" != "com.aistudio.foliodesk.vkmqrx" ]; then
+            echo "ERROR: Unexpected applicationId '$APP_ID' (must preserve com.aistudio.foliodesk.vkmqrx)"
+            exit 1
           fi
+
+          cp "$APK_SRC" "release_assets/papevia-${VERSION_NAME}-vc${VERSION_CODE}-debug.apk"
+          cp "$APK_SRC" "release_assets/foliodesk-latest-debug.apk"
+          cp "$META_SRC" "release_assets/output-metadata.json"
           git archive --format=zip --output="release_assets/foliodesk-latest-source.zip" HEAD
 
           echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
-          echo "versioned_apk=foliodesk-${VERSION_NAME}-vc${VERSION_CODE}-debug.apk" >> "$GITHUB_OUTPUT"
+          echo "versioned_apk=papevia-${VERSION_NAME}-vc${VERSION_CODE}-debug.apk" >> "$GITHUB_OUTPUT"
           ls -lh release_assets
 
-      - name: Upload GitHub Actions build artifact
+      - name: Build Signed Release AAB (when upload keystore secrets are configured)
+        id: release_aab
+        if: inputs.build_release_aab != false
+        env:
+          UPLOAD_KEYSTORE_BASE64: ${{ secrets.UPLOAD_KEYSTORE_BASE64 }}
+          UPLOAD_STORE_PASSWORD: ${{ secrets.UPLOAD_STORE_PASSWORD }}
+          UPLOAD_KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
+          PAPEVIA_DEVELOPER_NAME: ${{ secrets.PAPEVIA_DEVELOPER_NAME }}
+          PAPEVIA_PRIVACY_EMAIL: ${{ secrets.PAPEVIA_PRIVACY_EMAIL }}
+          PAPEVIA_SUPPORT_EMAIL: ${{ secrets.PAPEVIA_SUPPORT_EMAIL }}
+          PAPEVIA_PRIVACY_POLICY_URL: ${{ secrets.PAPEVIA_PRIVACY_POLICY_URL }}
+          RELEASE_MODE: ${{ inputs.release_mode || 'dev' }}
+          RELEASE_VERSION_CODE: ${{ inputs.release_version_code || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$UPLOAD_KEYSTORE_BASE64" ] || [ -z "$UPLOAD_STORE_PASSWORD" ] || [ -z "$UPLOAD_KEY_PASSWORD" ]; then
+            echo "Upload keystore secrets not configured; skipping signed Release AAB build."
+            echo "built=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          printf '%s' "$UPLOAD_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+          chmod 600 my-upload-key.jks
+
+          EXTRA_ARGS=()
+          if [ "$RELEASE_MODE" = "production" ]; then
+            EXTRA_ARGS+=("-PfoliodeskReleaseMode=production")
+            if [ -n "$RELEASE_VERSION_CODE" ]; then
+              EXTRA_ARGS+=("-PfoliodeskReleaseVersionCode=${RELEASE_VERSION_CODE}")
+            fi
+          fi
+
+          KEYSTORE_PATH="$(pwd)/my-upload-key.jks" \
+          STORE_PASSWORD="$UPLOAD_STORE_PASSWORD" \
+          KEY_PASSWORD="$UPLOAD_KEY_PASSWORD" \
+          gradle :app:bundleRelease --no-daemon --no-configuration-cache "${EXTRA_ARGS[@]}"
+
+          AAB_SRC="app/build/outputs/bundle/release/app-release.aab"
+          if [ ! -f "$AAB_SRC" ]; then
+            echo "ERROR: Expected signed AAB at $AAB_SRC"
+            exit 1
+          fi
+
+          mkdir -p release_bundle
+          cp "$AAB_SRC" "release_bundle/papevia-${{ steps.package.outputs.version_name }}-vc${{ steps.package.outputs.version_code }}-release.aab"
+          echo "built=true" >> "$GITHUB_OUTPUT"
+          ls -lh release_bundle
+
+      - name: Clean up temporary upload keystore
+        if: always()
+        shell: bash
+        run: rm -f my-upload-key.jks
+
+      - name: Upload Signed Release AAB Artifact (Protected Workflow Artifact)
+        if: steps.release_aab.outputs.built == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: foliodesk-latest-build
+          name: papevia-signed-release-aab
+          path: release_bundle/*.aab
+          retention-days: 14
+
+      - name: Upload Debug Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: papevia-latest-debug-build
           path: release_assets/*
           retention-days: 14
 
-      - name: Publish to rolling 'latest' GitHub Release
+      - name: Publish Debug Build to rolling 'latest' GitHub Release
         if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -142,10 +242,11 @@ jobs:
         run: |
           set -euo pipefail
           TAG="latest"
-          TITLE="FolioDesk Latest Build (${VERSION_NAME}, build ${VERSION_CODE})"
+          TITLE="Papevia Latest Build (${VERSION_NAME}, build ${VERSION_CODE})"
           NOTES=$(cat <<EOF
           Latest automated build for commit \`${GITHUB_SHA::8}\`.
 
+          - **App:** Papevia (\`com.aistudio.foliodesk.vkmqrx\`)
           - **Version:** \`${VERSION_NAME}\` (\`versionCode ${VERSION_CODE}\`)
           - **Direct APK download:** \`${VERSIONED_APK}\` (also mirrored as \`foliodesk-latest-debug.apk\`)
           - **Source archive:** \`foliodesk-latest-source.zip\`
@@ -186,13 +287,15 @@ jobs:
           VERSION_NAME: ${{ steps.package.outputs.version_name }}
           VERSION_CODE: ${{ steps.package.outputs.version_code }}
           VERSIONED_APK: ${{ steps.package.outputs.versioned_apk }}
+          AAB_BUILT: ${{ steps.release_aab.outputs.built || 'false' }}
         shell: bash
         run: |
           cat >> "$GITHUB_STEP_SUMMARY" <<EOF
-          ## FolioDesk Latest Build Ready (${VERSION_NAME}, build ${VERSION_CODE})
+          ## Papevia Latest Build Ready (${VERSION_NAME}, build ${VERSION_CODE})
 
           - **Release Page:** https://github.com/${GITHUB_REPOSITORY}/releases/tag/latest
           - **Direct Latest APK Download:** https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/foliodesk-latest-debug.apk
           - **Versioned APK:** https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/${VERSIONED_APK}
           - **Latest Source ZIP:** https://github.com/${GITHUB_REPOSITORY}/releases/download/latest/foliodesk-latest-source.zip
+          - **Signed Play Release AAB built:** \`${AAB_BUILT}\` (available in protected workflow artifacts when upload keystore secrets are configured)
           EOF

@@ -1,13 +1,13 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample backup rules file; uncomment and customize as necessary.
-   See https://developer.android.com/guide/topics/data/autobackup
-   for details.
-   Note: This file is ignored for devices older than API 31
-   See https://developer.android.com/about/versions/12/backup-restore
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android Auto Backup rules (API 24-30).
+  Privacy-first strict allowlist configuration:
+  - Because an explicit <include> is declared, Android Auto Backup backs up ONLY the
+    lightweight DataStore preferences file below.
+  - All other paths—including the Room workspace database (document references, filenames,
+    jobs, history, workflows), processed_pdfs, converted_files, and downloaded tesseract
+    OCR model packs—are excluded by default.
 -->
 <full-backup-content>
-    <!--
-   <include domain="sharedpref" path="."/>
-   <exclude domain="sharedpref" path="device.xml"/>
--->
+    <include domain="file" path="datastore/foliodesk_user_preferences.preferences_pb" />
 </full-backup-content>

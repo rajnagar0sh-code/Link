@@ -229,8 +229,8 @@ class Phase23NativeSelectionAndMultilingualOcrRobolectricTest {
 
     @Test
     fun `ocr language catalog includes 100+ verified tessdata_fast 4_1_0 models, scripts, search ranking, and excludes osd from user pickers`() {
-        assertEquals("Phase 3.3.1", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.3.1-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("Phase 4", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.4.0-dev", BrandIdentity.VERSION_LABEL)
 
         val languages = OcrLanguageCatalog.allLanguages
         val scripts = OcrLanguageCatalog.allScripts
@@ -801,6 +801,12 @@ class Phase23NativeSelectionAndMultilingualOcrRobolectricTest {
     @Test
     fun `app-wide UI cleanup removes developer cards from Workflows and Settings while keeping Phase 2_3 version and navigation intact`() {
         val container = WorkspaceContainer(context)
+        runBlocking {
+            container.preferencesRepository.acknowledgePrivacyPolicy(
+                BrandIdentity.PRIVACY_POLICY_VERSION,
+                System.currentTimeMillis()
+            )
+        }
         composeRule.setContent {
             FolioDeskApp(container = container)
         }

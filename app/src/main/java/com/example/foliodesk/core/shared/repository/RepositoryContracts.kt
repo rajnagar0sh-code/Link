@@ -28,6 +28,7 @@ interface DocumentRepository {
         modifiedAtEpochMs: Long
     )
     suspend fun removeDocumentReference(id: String)
+    suspend fun clearAllReferences()
 }
 
 interface FavoriteToolRepository {
@@ -56,6 +57,7 @@ interface ProcessingJobRepository {
 interface ActivityRepository {
     fun observeRecentActivity(limit: Int = 15): Flow<List<WorkspaceActivity>>
     suspend fun recordActivity(activity: WorkspaceActivity)
+    suspend fun clearAllActivity()
 }
 
 interface PreferencesRepository {
@@ -65,6 +67,9 @@ interface PreferencesRepository {
     suspend fun updateBackendEnvironment(environmentId: String)
     suspend fun updateToolLayoutMode(layoutMode: com.example.foliodesk.core.shared.domain.model.ToolLayoutMode)
     suspend fun updatePdfPageLayoutMode(layoutMode: com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode)
+    suspend fun updateDefaultPdfFitMode(fitMode: com.example.foliodesk.core.shared.domain.viewer.PdfFitMode)
+    suspend fun acknowledgePrivacyPolicy(policyVersion: String, acknowledgedEpochMs: Long)
+    suspend fun resetToDefaults(preservePrivacyAcknowledgement: Boolean = true)
 }
 
 /**

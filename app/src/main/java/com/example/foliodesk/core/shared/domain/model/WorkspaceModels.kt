@@ -122,11 +122,31 @@ enum class GreetingPeriod(val defaultEnglishText: String) {
     }
 }
 
+data class StorageUsageBreakdown(
+    val tempCacheBytes: Long = 0L,
+    val ocrModelsBytes: Long = 0L,
+    val workspaceDatabaseBytes: Long = 0L,
+    val appManagedExportsBytes: Long = 0L
+) {
+    val totalAppOwnedBytes: Long
+        get() = (tempCacheBytes.coerceAtLeast(0L) +
+            ocrModelsBytes.coerceAtLeast(0L) +
+            workspaceDatabaseBytes.coerceAtLeast(0L) +
+            appManagedExportsBytes.coerceAtLeast(0L))
+}
+
 data class UserPreferences(
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
     val compactDensity: Boolean = false,
     val preferredExecutionMode: ExecutionMode = ExecutionMode.LOCAL,
     val backendEnvironmentId: String = "development",
     val toolLayoutMode: ToolLayoutMode = ToolLayoutMode.LIST,
-    val pdfPageLayoutMode: PdfPageLayoutMode = PdfPageLayoutMode.CONTINUOUS_VERTICAL
-)
+    val pdfPageLayoutMode: PdfPageLayoutMode = PdfPageLayoutMode.CONTINUOUS_VERTICAL,
+    val defaultPdfFitMode: com.example.foliodesk.core.shared.domain.viewer.PdfFitMode =
+        com.example.foliodesk.core.shared.domain.viewer.PdfFitMode.FIT_PAGE,
+    val acknowledgedPrivacyPolicyVersion: String? = null,
+    val privacyAcknowledgedEpochMs: Long? = null
+) {
+    fun requiresPrivacyAcknowledgement(requiredPolicyVersion: String): Boolean =
+        acknowledgedPrivacyPolicyVersion != requiredPolicyVersion
+}

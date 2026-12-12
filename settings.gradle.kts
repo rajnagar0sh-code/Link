@@ -23,6 +23,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Project P"
+rootProject.name = "Papevia"
 
 include(":app")

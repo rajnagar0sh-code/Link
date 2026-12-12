@@ -358,17 +358,18 @@ class PdfDocumentWorkspaceActions(
         documentName: String,
         pageCount: Int
     ): Result<PrintDocumentAdapter> {
+        val brandName = com.example.foliodesk.presentation.brand.BrandIdentity.PRODUCT_NAME
         val adapter = PdfStreamPrintDocumentAdapter(
             context = context,
             fileIo = fileIo,
             uriReference = uriReference,
-            jobName = documentName.ifBlank { "Project P PDF" },
+            jobName = documentName.ifBlank { "$brandName PDF" },
             pageCount = pageCount
         )
         return runCatching {
             val printManager = activityContext.getSystemService(Context.PRINT_SERVICE) as? PrintManager
                 ?: throw IllegalStateException("System Print Service is unavailable on this device.")
-            val jobTitle = "ProjectP_${documentName.ifBlank { "Document" }}"
+            val jobTitle = "${brandName}_${documentName.ifBlank { "Document" }}"
             printManager.print(jobTitle, adapter, PrintAttributes.Builder().build())
             logger.info("PdfWorkspaceActions", "Dispatched PDF to Android PrintManager")
             adapter

@@ -160,7 +160,7 @@ fun PdfViewerScreen(
         val baseName = suggestedFileName ?: activeReady?.document?.metadata?.fileName?.let { name ->
             val stem = name.substringBeforeLast('.')
             "${stem}_copy.pdf"
-        } ?: "ProjectP_Copy.pdf"
+        } ?: "Papevia_Copy.pdf"
         pendingSaveCopyDisplayName = baseName
         saveCopyLauncher.launch(baseName)
     }

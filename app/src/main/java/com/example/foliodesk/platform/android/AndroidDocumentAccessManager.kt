@@ -194,9 +194,33 @@ class AndroidDocumentAccessManager(
     }
 
     override suspend fun measureTempCacheBytes(): Long = withContext(Dispatchers.IO) {
-        val dir = tempDirectory
-        if (!dir.exists()) return@withContext 0L
-        dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        measureDirectoryBytes(tempDirectory)
+    }
+
+    suspend fun measureStorageBreakdown(): com.example.foliodesk.core.shared.domain.model.StorageUsageBreakdown =
+        withContext(Dispatchers.IO) {
+            val tempBytes = measureDirectoryBytes(tempDirectory)
+            val ocrBytes = measureDirectoryBytes(File(context.filesDir, "tesseract"))
+            val exportsBytes = measureDirectoryBytes(File(context.filesDir, "processed_pdfs")) +
+                measureDirectoryBytes(File(context.filesDir, "converted_files"))
+            val dbBase = context.getDatabasePath("foliodesk_workspace.db")
+            val dbBytes = listOf(
+                dbBase,
+                File("${dbBase.absolutePath}-wal"),
+                File("${dbBase.absolutePath}-shm")
+            ).sumOf { file -> if (file.exists() && file.isFile) file.length() else 0L }
+
+            com.example.foliodesk.core.shared.domain.model.StorageUsageBreakdown(
+                tempCacheBytes = tempBytes,
+                ocrModelsBytes = ocrBytes,
+                workspaceDatabaseBytes = dbBytes,
+                appManagedExportsBytes = exportsBytes
+            )
+        }
+
+    private fun measureDirectoryBytes(dir: File): Long {
+        if (!dir.exists()) return 0L
+        return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
     }
 
     override suspend fun cleanTempCache(): Long = withContext(Dispatchers.IO) {

@@ -63,7 +63,10 @@ class HttpUrlConnectionOcrModelDownloader : OcrModelDownloader {
                 readTimeout = 45_000
                 instanceFollowRedirects = true
                 setRequestProperty("Accept", "application/octet-stream")
-                setRequestProperty("User-Agent", "ProjectP-Android-OCR/2.3")
+                setRequestProperty(
+                    "User-Agent",
+                    "${com.example.foliodesk.presentation.brand.BrandIdentity.PRODUCT_NAME}-Android-OCR/${com.example.foliodesk.presentation.brand.BrandIdentity.VERSION_LABEL}"
+                )
             }
             val statusCode = connection.responseCode
             if (statusCode !in 200..299) {

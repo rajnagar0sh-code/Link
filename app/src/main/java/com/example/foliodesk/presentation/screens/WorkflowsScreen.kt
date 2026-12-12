@@ -152,7 +152,7 @@ fun WorkflowsScreen(
             item(key = "blueprints_heading") {
                 SectionHeading(
                     title = stringResource(R.string.workflows_section_blueprints),
-                    subtitle = "Saved multi-step pipelines"
+                    subtitle = "Saved tool sequences (manual reference)"
                 )
             }
 
@@ -284,7 +284,7 @@ private fun WorkflowBlueprintCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 StatusPill(
-                    text = workflow.status.label,
+                    text = "Saved Blueprint",
                     containerColor = FolioTheme.extended.noticeContainer,
                     contentColor = FolioTheme.extended.notice
                 )
@@ -405,7 +405,7 @@ private fun WorkflowBlueprintComposerDialog(
                 }
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = "Blueprints are saved to your device. Automated multi-step execution is coming soon.",
+                    text = stringResource(R.string.workflows_phase_notice),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

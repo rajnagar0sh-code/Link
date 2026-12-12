@@ -760,8 +760,8 @@ class Phase27VisibleRenderingCacheAndMenuPerfRobolectricTest {
 
     @Test
     fun ocrToolRegistryMetadataToolCountsAndVersionMatchPhase27() {
-        assertEquals("Phase 3.3.1", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.3.1-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("Phase 4", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.4.0-dev", BrandIdentity.VERSION_LABEL)
 
         val allTools = Phase1ToolCatalog.entries
         assertEquals(53, allTools.size)

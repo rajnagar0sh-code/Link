@@ -2,6 +2,7 @@ package com.example.foliodesk
 
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -22,7 +23,18 @@ class OperationUiRobolectricTest {
 
     @Test
     fun `clicking Phase 2 tools from search launches real operation workspace screens`() {
-        composeRule.waitForIdle()
+        composeRule.waitUntil(timeoutMillis = 8_000L) {
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+            composeRule.onAllNodesWithTag("first_launch_continue_button").fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodesWithTag("home_universal_search_bar").fetchSemanticsNodes().isNotEmpty()
+        }
+        if (composeRule.onAllNodesWithTag("first_launch_continue_button").fetchSemanticsNodes().isNotEmpty()) {
+            composeRule.onNodeWithTag("first_launch_continue_button").performClick()
+            composeRule.waitUntil(timeoutMillis = 8_000L) {
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                composeRule.onAllNodesWithTag("home_universal_search_bar").fetchSemanticsNodes().isNotEmpty()
+            }
+        }
 
         // Open Universal Search -> search "Merge" -> tap Merge PDF -> opens PdfOperationScreen
         composeRule.onNodeWithTag("home_universal_search_bar").performClick()

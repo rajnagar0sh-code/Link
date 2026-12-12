@@ -775,9 +775,9 @@ class Phase26AspectRatioTextGeometryAndAutoScrollRobolectricTest {
         }
         composeRule.waitForIdle()
 
-        // Zoom to 2.5x in Continuous Vertical so the page overflows both vertically & horizontally
+        // Zoom to 2.5x in Continuous Vertical while keeping top of Page 1 (Line01) in view
         vm.setPageLayoutMode(PdfPageLayoutMode.CONTINUOUS_VERTICAL)
-        vm.setZoom(scale = 2.5f, animate = false)
+        vm.setZoom(scale = 2.5f, panOverride = PdfPanOffset.Zero, animate = false)
         composeRule.waitForIdle()
 
         // Select horizontally centered word "Charlie" on Line01 so its handle is clearly visible inside the viewport
@@ -917,8 +917,8 @@ class Phase26AspectRatioTextGeometryAndAutoScrollRobolectricTest {
 
     @Test
     fun versionMetadataMatchesPhase26Release() {
-        assertEquals("Phase 3.3.1", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.3.1-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("Phase 4", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.4.0-dev", BrandIdentity.VERSION_LABEL)
     }
 
     // ---------------------------------------------------------------------------------------------

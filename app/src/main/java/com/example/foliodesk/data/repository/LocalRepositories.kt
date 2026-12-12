@@ -82,6 +82,10 @@ class LocalDocumentRepository(
     override suspend fun removeDocumentReference(id: String) {
         dao.deleteById(id)
     }
+
+    override suspend fun clearAllReferences() {
+        dao.clearAll()
+    }
 }
 
 class LocalFavoriteToolRepository(
@@ -165,6 +169,10 @@ class LocalActivityRepository(
 
     override suspend fun recordActivity(activity: WorkspaceActivity) {
         dao.insert(activity.toEntity())
+    }
+
+    override suspend fun clearAllActivity() {
+        dao.clearAll()
     }
 }
 

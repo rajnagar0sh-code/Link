@@ -1,6 +1,7 @@
 package com.example.foliodesk.presentation.navigation
 
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -37,7 +38,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -59,14 +62,19 @@ import com.example.foliodesk.core.shared.domain.model.DocumentSource
 import com.example.foliodesk.core.shared.domain.model.ToolAvailability
 import com.example.foliodesk.core.shared.domain.model.ToolDefinition
 import com.example.foliodesk.core.shared.domain.registry.Phase1ToolCatalog
+import com.example.foliodesk.core.shared.legal.LegalDocumentPage
 import com.example.foliodesk.core.shared.processing.PdfOperationType
 import com.example.foliodesk.di.WorkspaceContainer
+import com.example.foliodesk.presentation.brand.BrandIdentity
 import com.example.foliodesk.presentation.components.ToolInspectorSheet
 import com.example.foliodesk.presentation.components.UniversalSearchOverlay
+import com.example.foliodesk.presentation.screens.FirstLaunchPrivacyScreen
 import com.example.foliodesk.presentation.screens.HomeScreen
 import com.example.foliodesk.presentation.screens.LibraryScreen
+import com.example.foliodesk.presentation.screens.OcrModelSettingsScreen
 import com.example.foliodesk.presentation.screens.PdfOperationScreen
 import com.example.foliodesk.presentation.screens.PdfViewerScreen
+import com.example.foliodesk.presentation.screens.PrivacyLegalDetailScreen
 import com.example.foliodesk.presentation.screens.SettingsScreen
 import com.example.foliodesk.presentation.screens.WorkflowsScreen
 import com.example.foliodesk.presentation.state.PdfOperationViewModel
@@ -80,8 +88,13 @@ object FolioRoutes {
     const val LIBRARY = "library"
     const val WORKFLOWS = "workflows"
     const val SETTINGS = "settings"
+    const val OCR_MODELS = "settings/ocr_models"
+    const val LEGAL_PATTERN = "settings/legal/{page}"
+    const val PRIVACY_INTRO_REVIEW = "settings/privacy_intro"
     const val PDF_VIEWER_PATTERN = "pdf_viewer?docId={docId}&uri={uri}"
     const val OPERATION_PATTERN = "operation/{toolId}?docId={docId}&uri={uri}"
+
+    fun legalPage(page: LegalDocumentPage): String = "settings/legal/${page.routeKey}"
 
     fun pdfViewer(documentId: String, uriReference: String): String {
         val encodedUri = Uri.encode(uriReference)
@@ -130,6 +143,10 @@ fun FolioDeskApp(
     val context = LocalContext.current
     val navController = rememberNavController()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val requiresPrivacyGate = !uiState.isLoading &&
+        uiState.preferences.requiresPrivacyAcknowledgement(BrandIdentity.PRIVACY_POLICY_VERSION)
+    var showFirstLaunchPolicy by remember { mutableStateOf(false) }
 
     val openSinglePdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -190,8 +207,9 @@ fun FolioDeskApp(
         }
     }
 
-    LaunchedEffect(initialExternalPdfUri) {
-        if (initialExternalPdfUri != null) {
+    // Queue incoming external PDF intents until preferences have loaded and privacy intro is acknowledged.
+    LaunchedEffect(initialExternalPdfUri, uiState.isLoading, requiresPrivacyGate) {
+        if (initialExternalPdfUri != null && !uiState.isLoading && !requiresPrivacyGate) {
             workspaceViewModel.importAndOptionallyOpen(
                 uris = listOf(initialExternalPdfUri),
                 source = DocumentSource.LOCAL_SAF,
@@ -238,6 +256,28 @@ fun FolioDeskApp(
     }
 
     FolioDeskTheme(themeMode = uiState.preferences.themeMode) {
+        if (requiresPrivacyGate) {
+            if (showFirstLaunchPolicy) {
+                BackHandler { showFirstLaunchPolicy = false }
+                PrivacyLegalDetailScreen(
+                    page = LegalDocumentPage.PRIVACY_POLICY,
+                    privacyAcknowledgedEpochMs = uiState.preferences.privacyAcknowledgedEpochMs,
+                    onNavigateBack = { showFirstLaunchPolicy = false }
+                )
+            } else {
+                FirstLaunchPrivacyScreen(
+                    isReviewMode = false,
+                    hasQueuedExternalDocument = initialExternalPdfUri != null,
+                    onReadFullPrivacyPolicy = { showFirstLaunchPolicy = true },
+                    onContinue = {
+                        showFirstLaunchPolicy = false
+                        workspaceViewModel.acknowledgePrivacyPolicy(BrandIdentity.PRIVACY_POLICY_VERSION)
+                    }
+                )
+            }
+            return@FolioDeskTheme
+        }
+
         val navBackStackEntry by navController.currentBackStackEntryAsState()
         val currentDestination = navBackStackEntry?.destination
         val isTopLevelRoute = TopLevelDestination.entries.any { dest ->
@@ -378,8 +418,74 @@ fun FolioDeskApp(
                                     uiState = uiState,
                                     onThemeModeChange = workspaceViewModel::updateThemeMode,
                                     onCompactDensityChange = workspaceViewModel::updateCompactDensity,
-                                    onBackendEnvChange = workspaceViewModel::updateBackendEnvironment,
-                                    onCleanTempCache = workspaceViewModel::cleanTemporaryCache
+                                    onToolLayoutModeChange = workspaceViewModel::updateToolLayoutMode,
+                                    onPdfPageLayoutModeChange = workspaceViewModel::updatePdfPageLayoutMode,
+                                    onDefaultPdfFitModeChange = workspaceViewModel::updateDefaultPdfFitMode,
+                                    onOpenOcrModelManager = {
+                                        navController.navigate(FolioRoutes.OCR_MODELS) {
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                    onCleanTempCache = workspaceViewModel::cleanTemporaryCache,
+                                    onClearCompletedJobs = workspaceViewModel::clearCompletedJobs,
+                                    onClearRecentActivity = workspaceViewModel::clearRecentActivity,
+                                    onClearLibraryReferences = workspaceViewModel::clearLibraryReferences,
+                                    onOpenLegalPage = { legalPage ->
+                                        navController.navigate(FolioRoutes.legalPage(legalPage)) {
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                    onOpenPrivacyIntro = {
+                                        navController.navigate(FolioRoutes.PRIVACY_INTRO_REVIEW) {
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                    onResetSettings = workspaceViewModel::resetSettingsToDefaults,
+                                    onRefreshStorage = workspaceViewModel::refreshStorageBreakdown
+                                )
+                            }
+
+                            composable(FolioRoutes.OCR_MODELS) {
+                                OcrModelSettingsScreen(
+                                    models = uiState.ocrModels,
+                                    ocrStorageBytes = uiState.storageBreakdown.ocrModelsBytes,
+                                    isModelInUse = workspaceViewModel::isOcrModelInUse,
+                                    onRefresh = workspaceViewModel::refreshOcrModels,
+                                    onDownloadModel = workspaceViewModel::downloadOcrModel,
+                                    onCancelDownload = workspaceViewModel::cancelOcrModelDownload,
+                                    onDeleteModel = workspaceViewModel::deleteOcrModel,
+                                    onNavigateBack = { navController.popBackStack() }
+                                )
+                            }
+
+                            composable(
+                                route = FolioRoutes.LEGAL_PATTERN,
+                                arguments = listOf(navArgument("page") { type = NavType.StringType })
+                            ) { backStackEntry ->
+                                val pageKey = backStackEntry.arguments?.getString("page")
+                                val page = LegalDocumentPage.fromRouteKey(pageKey)
+                                PrivacyLegalDetailScreen(
+                                    page = page,
+                                    privacyAcknowledgedEpochMs = uiState.preferences.privacyAcknowledgedEpochMs,
+                                    onNavigateBack = { navController.popBackStack() },
+                                    onNavigateToPage = { targetPage ->
+                                        navController.navigate(FolioRoutes.legalPage(targetPage)) {
+                                            launchSingleTop = true
+                                        }
+                                    }
+                                )
+                            }
+
+                            composable(FolioRoutes.PRIVACY_INTRO_REVIEW) {
+                                FirstLaunchPrivacyScreen(
+                                    isReviewMode = true,
+                                    hasQueuedExternalDocument = false,
+                                    onReadFullPrivacyPolicy = {
+                                        navController.navigate(FolioRoutes.legalPage(LegalDocumentPage.PRIVACY_POLICY)) {
+                                            launchSingleTop = true
+                                        }
+                                    },
+                                    onContinue = { navController.popBackStack() }
                                 )
                             }
 

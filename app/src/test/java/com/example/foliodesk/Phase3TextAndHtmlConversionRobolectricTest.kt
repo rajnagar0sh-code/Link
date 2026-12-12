@@ -9,6 +9,7 @@ import android.util.Base64
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -594,8 +595,8 @@ class Phase3TextAndHtmlConversionRobolectricTest {
 
     @Test
     fun registryVersioningAndViewModelLibraryRegistrationMeetPhase3Requirements() = runBlocking {
-        assertEquals("Phase 3.3.1", BrandIdentity.RELEASE_PHASE)
-        assertEquals("0.3.3.1-dev", BrandIdentity.VERSION_LABEL)
+        assertEquals("Phase 4", BrandIdentity.RELEASE_PHASE)
+        assertEquals("0.4.0-dev", BrandIdentity.VERSION_LABEL)
 
         val registry = DefaultToolRegistry()
         val all = registry.getAll()
@@ -673,7 +674,18 @@ class Phase3TextAndHtmlConversionRobolectricTest {
 
     @Test
     fun composeUiLaunchesPhase3ConversionToolsAndKeepsOfficeToolsPlanned() {
-        composeRule.waitForIdle()
+        composeRule.waitUntil(timeoutMillis = 8_000L) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeRule.onAllNodesWithTag("first_launch_continue_button").fetchSemanticsNodes().isNotEmpty() ||
+                composeRule.onAllNodesWithTag("home_universal_search_bar").fetchSemanticsNodes().isNotEmpty()
+        }
+        if (composeRule.onAllNodesWithTag("first_launch_continue_button").fetchSemanticsNodes().isNotEmpty()) {
+            composeRule.onNodeWithTag("first_launch_continue_button").performClick()
+            composeRule.waitUntil(timeoutMillis = 8_000L) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle()
+                composeRule.onAllNodesWithTag("home_universal_search_bar").fetchSemanticsNodes().isNotEmpty()
+            }
+        }
 
         // Search "TXT to PDF" -> launches real conversion screen with inline text editor
         composeRule.onNodeWithTag("home_universal_search_bar").performClick()

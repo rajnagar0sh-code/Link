@@ -12,7 +12,9 @@ import com.example.foliodesk.core.shared.domain.model.DocumentSortOrder
 import com.example.foliodesk.core.shared.domain.model.DocumentSource
 import com.example.foliodesk.core.shared.domain.model.DocumentType
 import com.example.foliodesk.core.shared.domain.model.LibraryFilter
+import com.example.foliodesk.core.shared.domain.model.PdfPageLayoutMode
 import com.example.foliodesk.core.shared.domain.model.StorageOverview
+import com.example.foliodesk.core.shared.domain.model.StorageUsageBreakdown
 import com.example.foliodesk.core.shared.domain.model.ToolAvailability
 import com.example.foliodesk.core.shared.domain.model.ToolCategory
 import com.example.foliodesk.core.shared.domain.model.ToolDefinition
@@ -24,9 +26,15 @@ import com.example.foliodesk.core.shared.domain.model.WorkflowStep
 import com.example.foliodesk.core.shared.domain.model.WorkspaceActivity
 import com.example.foliodesk.core.shared.domain.validation.DocumentValidator
 import com.example.foliodesk.core.shared.domain.validation.ValidationResult
+import com.example.foliodesk.core.shared.domain.viewer.PdfFitMode
+import com.example.foliodesk.core.shared.ocr.OcrModelDefinition
+import com.example.foliodesk.core.shared.ocr.OcrModelDownloadResult
+import com.example.foliodesk.core.shared.ocr.OcrModelInfo
+import com.example.foliodesk.core.shared.ocr.OcrModelInstallState
 import com.example.foliodesk.core.shared.processing.ProcessingJob
 import com.example.foliodesk.di.WorkspaceContainer
 import com.example.foliodesk.platform.android.DocumentImportResult
+import com.example.foliodesk.presentation.brand.BrandIdentity
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -68,6 +76,8 @@ data class WorkspaceUiState(
     val processingJobs: List<ProcessingJob> = emptyList(),
     val recentActivity: List<WorkspaceActivity> = emptyList(),
     val tempCacheBytes: Long = 0L,
+    val storageBreakdown: StorageUsageBreakdown = StorageUsageBreakdown(),
+    val ocrModels: List<OcrModelInfo> = emptyList(),
     val inspectedTool: ToolDefinition? = null,
     val inspectedToolSettings: Map<String, String> = emptyMap(),
     val feedback: WorkspaceFeedback? = null
@@ -131,6 +141,9 @@ data class WorkspaceUiState(
             tempCacheBytes = tempCacheBytes
         )
 
+    val installedOcrModelCount: Int
+        get() = ocrModels.count { it.state == OcrModelInstallState.INSTALLED }
+
     val activeBackendTier: EnvironmentTier
         get() = EnvironmentTier.fromId(preferences.backendEnvironmentId)
 }
@@ -145,7 +158,7 @@ class WorkspaceViewModel(
     private val isSearchActiveFlow = MutableStateFlow(false)
     private val libraryFilterFlow = MutableStateFlow(LibraryFilter.ALL)
     private val librarySortOrderFlow = MutableStateFlow(DocumentSortOrder.RECENTLY_OPENED)
-    private val tempCacheBytesFlow = MutableStateFlow(0L)
+    private val storageBreakdownFlow = MutableStateFlow(StorageUsageBreakdown())
     private val inspectedToolIdFlow = MutableStateFlow<String?>(null)
     private val feedbackFlow = MutableStateFlow<WorkspaceFeedback?>(null)
 
@@ -177,15 +190,22 @@ class WorkspaceViewModel(
         UiControlSnapshot(category, query, searchActive, libraryFilter, sortOrder)
     }
 
+    private val systemGroupFlow = combine(
+        container.activityRepository.observeRecentActivity(limit = 12),
+        storageBreakdownFlow,
+        container.ocrModelManager.observeModels()
+    ) { activities, breakdown, ocrModels ->
+        SystemSnapshot(activities, breakdown, ocrModels)
+    }
+
     val uiState: StateFlow<WorkspaceUiState> = combine(
         dataGroupFlow,
         uiControlGroupFlow,
-        container.activityRepository.observeRecentActivity(limit = 12),
-        tempCacheBytesFlow,
+        systemGroupFlow,
         combine(inspectedToolIdFlow, inspectedToolSettingsFlow, feedbackFlow) { toolId, settings, fb ->
             Triple(toolId, settings, fb)
         }
-    ) { data, controls, activities, cacheBytes, inspector ->
+    ) { data, controls, sys, inspector ->
         val (inspectedId, toolSettings, feedback) = inspector
         val allTools = container.toolRegistry.getAll()
         WorkspaceUiState(
@@ -202,8 +222,10 @@ class WorkspaceViewModel(
             librarySortOrder = controls.librarySortOrder,
             workflows = data.workflows,
             processingJobs = data.jobs,
-            recentActivity = activities,
-            tempCacheBytes = cacheBytes,
+            recentActivity = sys.activities,
+            tempCacheBytes = sys.storageBreakdown.tempCacheBytes,
+            storageBreakdown = sys.storageBreakdown,
+            ocrModels = sys.ocrModels,
             inspectedTool = inspectedId?.let { container.toolRegistry.getById(it) },
             inspectedToolSettings = toolSettings,
             feedback = feedback
@@ -219,7 +241,8 @@ class WorkspaceViewModel(
     )
 
     init {
-        refreshTempCacheSize()
+        refreshStorageBreakdown()
+        refreshOcrModels()
     }
 
     fun searchTools(query: String): List<ToolDefinition> =
@@ -352,6 +375,7 @@ class WorkspaceViewModel(
             if (openFirstIfPdf && firstPdfToOpen != null) {
                 openDocument(firstPdfToOpen)
             }
+            refreshStorageBreakdown()
         }
     }
 
@@ -397,7 +421,8 @@ class WorkspaceViewModel(
     fun removeDocumentReference(document: DocumentItem) {
         viewModelScope.launch {
             container.documentRepository.removeDocumentReference(document.id)
-            showFeedback("Removed reference from workspace. Original file was not modified.", isError = false)
+            refreshStorageBreakdown()
+            showFeedback("Removed reference from Library. Your original file was not deleted.", isError = false)
         }
     }
 
@@ -416,7 +441,7 @@ class WorkspaceViewModel(
             val candidate = WorkflowDefinition(
                 id = UUID.randomUUID().toString(),
                 name = name.trim(),
-                description = description.trim().ifBlank { "Custom multi-step document pipeline blueprint." },
+                description = description.trim().ifBlank { "Custom multi-step document tool sequence." },
                 steps = stepToolIds.mapIndexed { idx, toolId -> WorkflowStep(idx, toolId) },
                 status = WorkflowStatus.READY,
                 createdEpochMs = now,
@@ -433,7 +458,7 @@ class WorkspaceViewModel(
                     recordActivity(
                         type = ActivityType.WORKFLOW_SAVED,
                         title = candidate.name,
-                        detail = "${candidate.steps.size} step(s) validated"
+                        detail = "${candidate.steps.size} step(s) saved"
                     )
                     showFeedback("Saved workflow blueprint '${candidate.name}'.", isError = false)
                 }
@@ -451,6 +476,24 @@ class WorkspaceViewModel(
     fun clearCompletedJobs() {
         viewModelScope.launch {
             container.processingJobRepository.clearTerminalJobs()
+            refreshStorageBreakdown()
+            showFeedback("Cleared completed job history.", isError = false)
+        }
+    }
+
+    fun clearRecentActivity() {
+        viewModelScope.launch {
+            container.activityRepository.clearAllActivity()
+            refreshStorageBreakdown()
+            showFeedback("Cleared recent workspace activity.", isError = false)
+        }
+    }
+
+    fun clearLibraryReferences() {
+        viewModelScope.launch {
+            container.documentRepository.clearAllReferences()
+            refreshStorageBreakdown()
+            showFeedback("Cleared Library references. Original files on your device were not deleted.", isError = false)
         }
     }
 
@@ -478,10 +521,41 @@ class WorkspaceViewModel(
         }
     }
 
+    fun updatePdfPageLayoutMode(layoutMode: PdfPageLayoutMode) {
+        viewModelScope.launch {
+            container.preferencesRepository.updatePdfPageLayoutMode(layoutMode)
+        }
+    }
+
+    fun updateDefaultPdfFitMode(fitMode: PdfFitMode) {
+        viewModelScope.launch {
+            container.preferencesRepository.updateDefaultPdfFitMode(fitMode)
+        }
+    }
+
+    fun acknowledgePrivacyPolicy(
+        policyVersion: String = BrandIdentity.PRIVACY_POLICY_VERSION,
+        timestampEpochMs: Long = System.currentTimeMillis()
+    ) {
+        viewModelScope.launch {
+            container.preferencesRepository.acknowledgePrivacyPolicy(
+                policyVersion = policyVersion,
+                acknowledgedEpochMs = timestampEpochMs
+            )
+        }
+    }
+
+    fun resetSettingsToDefaults() {
+        viewModelScope.launch {
+            container.preferencesRepository.resetToDefaults(preservePrivacyAcknowledgement = true)
+            showFeedback("Settings restored to defaults. Your documents, OCR packs, and workflows were kept.", isError = false)
+        }
+    }
+
     fun cleanTemporaryCache() {
         viewModelScope.launch {
             val reclaimed = container.documentAccessManager.cleanTempCache()
-            refreshTempCacheSize()
+            refreshStorageBreakdown()
             recordActivity(
                 type = ActivityType.CACHE_CLEANED,
                 title = "Temporary cache cleaned",
@@ -494,14 +568,67 @@ class WorkspaceViewModel(
         }
     }
 
-    fun dismissFeedback() {
-        feedbackFlow.value = null
+    fun refreshStorageBreakdown() {
+        viewModelScope.launch {
+            storageBreakdownFlow.value = container.documentAccessManager.measureStorageBreakdown()
+        }
     }
 
-    private fun refreshTempCacheSize() {
+    fun refreshOcrModels() {
         viewModelScope.launch {
-            tempCacheBytesFlow.value = container.documentAccessManager.measureTempCacheBytes()
+            container.ocrModelManager.refreshModelStates()
+            refreshStorageBreakdown()
         }
+    }
+
+    fun isOcrModelInUse(modelCode: String): Boolean = container.ocrModelManager.isModelInUse(modelCode)
+
+    fun downloadOcrModel(model: OcrModelDefinition) {
+        viewModelScope.launch {
+            when (val result = container.ocrModelManager.downloadModel(model)) {
+                is OcrModelDownloadResult.Success -> {
+                    refreshStorageBreakdown()
+                    showFeedback("Downloaded ${model.displayName} OCR pack.", isError = false)
+                }
+
+                is OcrModelDownloadResult.Cancelled -> {
+                    refreshStorageBreakdown()
+                    showFeedback("Cancelled download of ${model.displayName}.", isError = false)
+                }
+
+                is OcrModelDownloadResult.Failure -> {
+                    refreshStorageBreakdown()
+                    showFeedback(result.message, isError = true)
+                }
+            }
+        }
+    }
+
+    fun cancelOcrModelDownload(modelCode: String) {
+        container.ocrModelManager.cancelDownload(modelCode)
+    }
+
+    fun deleteOcrModel(model: OcrModelDefinition) {
+        viewModelScope.launch {
+            if (container.ocrModelManager.isModelInUse(model.code)) {
+                showFeedback(
+                    "${model.displayName} is currently in use by an active OCR job and cannot be removed right now.",
+                    isError = true
+                )
+                return@launch
+            }
+            val deleted = container.ocrModelManager.deleteModel(model)
+            refreshStorageBreakdown()
+            if (deleted) {
+                showFeedback("Removed ${model.displayName} OCR pack from device storage.", isError = false)
+            } else {
+                showFeedback("Could not remove ${model.displayName}. It may currently be in use.", isError = true)
+            }
+        }
+    }
+
+    fun dismissFeedback() {
+        feedbackFlow.value = null
     }
 
     private fun showFeedback(message: String, isError: Boolean) {
@@ -536,6 +663,12 @@ class WorkspaceViewModel(
         val isSearchActive: Boolean,
         val libraryFilter: LibraryFilter,
         val librarySortOrder: DocumentSortOrder
+    )
+
+    private data class SystemSnapshot(
+        val activities: List<WorkspaceActivity>,
+        val storageBreakdown: StorageUsageBreakdown,
+        val ocrModels: List<OcrModelInfo>
     )
 
     class Factory(private val container: WorkspaceContainer) : ViewModelProvider.Factory {

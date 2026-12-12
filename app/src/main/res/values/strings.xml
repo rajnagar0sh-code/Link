@@ -1,7 +1,7 @@
 <resources>
-    <!-- Centralized Product Branding (replace here and in BrandIdentity.kt when finalizing product name) -->
-    <string name="app_name">Project P</string>
-    <string name="app_tagline">Document Workspace</string>
+    <!-- Centralized Product Branding (update alongside BrandIdentity.kt, metadata.json, and settings.gradle.kts) -->
+    <string name="app_name">Papevia</string>
+    <string name="app_tagline">PDF &amp; Document Studio</string>
 
     <!-- Navigation -->
     <string name="nav_home">Home</string>
@@ -14,7 +14,7 @@
     <string name="home_greeting_noon">Good noon</string>
     <string name="home_greeting_afternoon">Good afternoon</string>
     <string name="home_greeting_evening">Good evening</string>
-    <string name="home_workspace_subtitle">Precision PDF &amp; document studio</string>
+    <string name="home_workspace_subtitle">PDF &amp; Document Studio</string>
     <string name="home_search_placeholder">Search tools, categories, or files…</string>
     <string name="action_open_pdf">Open PDF</string>
     <string name="action_import_images">Import Images</string>
@@ -41,7 +41,7 @@
     <string name="library_empty_recent_title">No recent document activity yet</string>
     <string name="library_empty_recent_body">PDFs you open in the viewer or create with processing tools will appear here in chronological order.</string>
     <string name="library_empty_processed_title">No processed documents yet</string>
-    <string name="library_empty_processed_body">Documents created by Merge, Split, Remove, Extract, Organize, Rotate, Compress, or OCR will appear here.</string>
+    <string name="library_empty_processed_body">Documents created by Merge, Split, Remove, Extract, Organize, Rotate, Compress, OCR, or Conversion tools will appear here.</string>
     <string name="library_empty_filtered_title">No files match this filter</string>
     <string name="library_empty_filtered_body">Switch filters or add new PDFs and images to your library.</string>
 
@@ -62,33 +62,75 @@
 
     <!-- Workflows -->
     <string name="workflows_title">Workflows</string>
-    <string name="workflows_subtitle">Save multi-step pipelines and view recent jobs</string>
+    <string name="workflows_subtitle">Saved tool sequences and recent processing jobs</string>
     <string name="workflows_create_blueprint">New Blueprint</string>
     <string name="workflows_section_blueprints">Saved Blueprints</string>
-    <string name="workflows_section_pipeline">Processing Pipeline</string>
     <string name="workflows_section_jobs">Recent Jobs</string>
     <string name="workflows_empty_title">No workflow blueprints yet</string>
-    <string name="workflows_empty_body">Create multi-step document pipelines from available tools. Automated batch execution is coming soon.</string>
+    <string name="workflows_empty_body">Save a sequence of document tools for future use. Automatic multi-step execution is not available yet.</string>
     <string name="workflows_jobs_empty">No processing jobs yet.</string>
-    <string name="workflows_phase_notice">Single-tool PDF operations run locally on your device. Automated multi-step workflow execution is coming soon.</string>
+    <string name="workflows_phase_notice">Save a sequence of document tools for future use and review your recent jobs here. Automatic multi-step execution is not available yet.</string>
+
+    <!-- First-Launch Privacy Introduction -->
+    <string name="first_launch_welcome_title">Welcome to Papevia</string>
+    <string name="first_launch_welcome_subtitle">Local-first PDF &amp; Document Studio</string>
+    <string name="first_launch_summary_lead">Before you begin, here is how Papevia handles your files and device storage:</string>
+    <string name="first_launch_point_local_title">Local document processing</string>
+    <string name="first_launch_point_local_body">Viewing, organizing, converting, and OCR run locally on your device. Your documents are never uploaded to an app-operated server, and original files are never modified.</string>
+    <string name="first_launch_point_ocr_title">On-demand OCR language packs</string>
+    <string name="first_launch_point_ocr_body">OCR language and script models are downloaded over HTTPS from the public Tesseract tessdata_fast repository only when you explicitly request them.</string>
+    <string name="first_launch_point_storage_title">App storage &amp; Android backup</string>
+    <string name="first_launch_point_storage_body">Preferences, Library references, job history, blueprints, and downloaded OCR packs stay in app storage. Android Backup is configured to exclude your documents, Library database, exports, and OCR packs; only lightweight preferences may be backed up by Android if enabled on your device.</string>
+    <string name="first_launch_read_policy">Read Full Privacy Policy</string>
+    <string name="first_launch_continue">Continue</string>
+    <string name="first_launch_ack_note">Continuing acknowledges that you have reviewed how Papevia handles your files. No extra permissions or advertising consent are requested.</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
-    <string name="settings_section_appearance">Appearance &amp; Workspace</string>
+    <string name="settings_section_appearance">Appearance</string>
     <string name="settings_theme_label">Theme</string>
     <string name="settings_theme_system">System</string>
     <string name="settings_theme_light">Light</string>
     <string name="settings_theme_dark">Dark</string>
     <string name="settings_compact_density">Compact workspace density</string>
     <string name="settings_compact_density_desc">Fit more tools and document rows on screen</string>
-    <string name="settings_section_backend">Cloud &amp; Backend Architecture</string>
-    <string name="settings_backend_env">Target environment</string>
-    <string name="settings_backend_status_unconfigured">Not Configured (Local Engine Mode)</string>
-    <string name="settings_section_storage">Storage &amp; Privacy</string>
+    <string name="settings_tool_layout">Tool directory layout</string>
+    <string name="settings_tool_layout_list">List</string>
+    <string name="settings_tool_layout_grid">Grid</string>
+
+    <string name="settings_section_reader">PDF Reader</string>
+    <string name="settings_reader_default_layout">Default page layout</string>
+    <string name="settings_reader_default_layout_desc">Applied when opening PDF documents</string>
+    <string name="settings_reader_default_fit">Default page fit</string>
+    <string name="settings_reader_default_fit_desc">Initial zoom fit for newly opened PDFs</string>
+
+    <string name="settings_section_ocr">OCR &amp; Language Models</string>
+    <string name="settings_ocr_manage">Manage OCR language packs</string>
+    <string name="settings_ocr_manage_desc">Download, verify, or remove offline Tesseract language and script models</string>
+
+    <string name="settings_section_storage">Storage &amp; Data</string>
     <string name="settings_clear_temp">Clean temporary cache</string>
-    <string name="settings_clear_temp_desc">Safely remove temporary files without affecting your original documents</string>
+    <string name="settings_clear_temp_desc">Remove temporary scratch files without affecting original documents</string>
+    <string name="settings_clear_jobs">Clear completed job history</string>
+    <string name="settings_clear_jobs_desc">Remove finished, failed, and cancelled job records</string>
+    <string name="settings_clear_activity">Clear recent activity log</string>
+    <string name="settings_clear_activity_desc">Clear recorded workspace activity entries</string>
+    <string name="settings_clear_library">Clear Library references</string>
+    <string name="settings_clear_library_desc">Removes references from Papevia only — original files on your device are never deleted</string>
+    <string name="settings_reset_settings">Reset Settings</string>
+    <string name="settings_reset_settings_desc">Restore Appearance and PDF Reader preferences to defaults while keeping documents, exports, OCR packs, and workflows</string>
+
+    <string name="settings_section_privacy_legal">Privacy &amp; Legal</string>
+    <string name="settings_legal_privacy_policy">Privacy Policy</string>
+    <string name="settings_legal_data_summary">Data Handling Summary</string>
+    <string name="settings_legal_terms">Terms of Use</string>
+    <string name="settings_legal_licences">Open-Source Licences</string>
+    <string name="settings_legal_contact">Contact &amp; Support</string>
+    <string name="settings_legal_review_intro">Privacy Introduction</string>
     <string name="settings_privacy_note">Documents are processed locally on your device and their contents are never logged.</string>
+
     <string name="settings_section_about">About</string>
+    <string name="settings_open_external_policy">Open Public Policy Webpage</string>
 
     <!-- PDF Viewer -->
     <string name="viewer_loading">Rendering PDF document…</string>
@@ -136,13 +178,10 @@
     <!-- Tool Inspector -->
     <string name="tool_status_available">Available</string>
     <string name="tool_status_planned">Coming Soon</string>
-    <string name="tool_status_beta">Preview</string>
     <string name="tool_not_implemented_banner">This tool is coming soon and cannot be run yet.</string>
     <string name="tool_action_open_viewer">Open PDF Viewer</string>
     <string name="tool_action_close">Close</string>
 
     <!-- Generic States -->
     <string name="state_loading">Loading workspace…</string>
-    <string name="state_error_generic">Something went wrong</string>
-    <string name="state_retry">Retry</string>
 </resources>
